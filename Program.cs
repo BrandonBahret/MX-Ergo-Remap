@@ -38,6 +38,7 @@ public sealed class MainForm : Form
     // Synthetic mouse targets held on behalf of each physical source, plus how many sources hold each target.
     readonly Dictionary<string, string> activeMouseTargets = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, int> heldTargetCounts = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, System.Windows.Forms.Timer> pendingLeftClicks = new(StringComparer.OrdinalIgnoreCase);
     bool running = true, toggling, allowExit;
     bool editingShift;                       // which layer the Buttons screen is editing
     int wheelAccum, wheelInject;             // partial-notch accumulators (see HandleWheel)
@@ -72,6 +73,7 @@ public sealed class MainForm : Form
     const string ShiftHold = "Shift layer (hold)";
     const string Inherit = "Same as base layer";       // pseudo-action: removes a shift-layer override
     const int DoubleTapWindowMs = 300;
+    const int LeftClickHoldThresholdMs = 150;
     static readonly string[] DivertedButtons = { "Middle button", "Back", "Forward", "Precision Mode", "Wheel tilt left", "Wheel tilt right" };
 
     static readonly string[] CategoryOrder = { "Layers", "Recommended", "Media", "Mouse", "Keyboard", "Windows", "Utility", "Custom actions" };
@@ -1268,7 +1270,8 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (!running || toggling || activeMouseTargets.ContainsKey(source) || shiftHolders.Contains(source) || buttonPresses.ContainsKey(source)) return;
+        if (!running || toggling || activeMouseTargets.ContainsKey(source) || pendingLeftClicks.ContainsKey(source) ||
+            shiftHolders.Contains(source) || buttonPresses.ContainsKey(source)) return;
 
         if (pendingTaps.TryGetValue(source, out var pending))
         {
@@ -1402,19 +1405,49 @@ public sealed class MainForm : Form
 
         if (string.IsNullOrWhiteSpace(target)) return;
 
+        if (allowHold && actionName == "Left click")
+        {
+            ScheduleLeftClickOrHold(source);
+            return;
+        }
+
         if (!allowHold)
         {
-            SendMouseTarget(target, true);
-            SendMouseTarget(target, false);
+            if (target.Equals("Left mouse button", StringComparison.OrdinalIgnoreCase))
+                SendLeftClick();
+            else
+            {
+                SendMouseTarget(target, true);
+                SendMouseTarget(target, false);
+            }
         }
         else
         {
-            // Remember the target per source (before sending down) so the release cannot hit a different button.
-            activeMouseTargets[source] = target;
-            int count = heldTargetCounts.GetValueOrDefault(target);
-            heldTargetCounts[target] = count + 1;
-            if (count == 0) SendMouseTarget(target, true);
+            BeginMouseTargetHold(source, target);
         }
+    }
+
+    void ScheduleLeftClickOrHold(string source)
+    {
+        var timer = new System.Windows.Forms.Timer { Interval = LeftClickHoldThresholdMs };
+        pendingLeftClicks[source] = timer;
+        timer.Tick += (_, _) =>
+        {
+            if (!pendingLeftClicks.Remove(source, out var current) || !ReferenceEquals(current, timer)) return;
+            timer.Stop();
+            timer.Dispose();
+            BeginMouseTargetHold(source, "Left mouse button");
+        };
+        timer.Start();
+    }
+
+    void BeginMouseTargetHold(string source, string target)
+    {
+        // Remember the target per source (before sending down) so the release cannot hit a different button.
+        activeMouseTargets[source] = target;
+        int count = heldTargetCounts.GetValueOrDefault(target);
+        heldTargetCounts[target] = count + 1;
+        if (count == 0) SendMouseTarget(target, true);
     }
 
     void RunPowerShellCommand(string command)
@@ -1554,6 +1587,13 @@ public sealed class MainForm : Form
     void ReleaseSource(string source)
     {
         if (shiftHolders.Remove(source) && shiftHolders.Count == 0) SetStatus("Shift layer released.");
+        if (pendingLeftClicks.Remove(source, out var pendingClick))
+        {
+            pendingClick.Stop();
+            pendingClick.Dispose();
+            SendLeftClick();
+            return;
+        }
         if (!activeMouseTargets.Remove(source, out var target)) return;
         int count = heldTargetCounts.GetValueOrDefault(target) - 1;
         if (count <= 0)
@@ -1572,6 +1612,12 @@ public sealed class MainForm : Form
         heldTargetCounts.Clear();
         shiftHolders.Clear();
         buttonPresses.Clear();
+        foreach (var timer in pendingLeftClicks.Values)
+        {
+            timer.Stop();
+            timer.Dispose();
+        }
+        pendingLeftClicks.Clear();
         foreach (var pending in pendingTaps.Values)
         {
             pending.Timer.Stop();
@@ -1669,6 +1715,20 @@ public sealed class MainForm : Form
         mouse_event(flag, 0, 0, data, UIntPtr.Zero);
     }
 
+    void SendLeftClick()
+    {
+        var inputs = new[]
+        {
+            new NativeInput { Type = 0, Data = new NativeInputUnion { Mouse = new NativeMouseInput { Flags = 0x0002 } } },
+            new NativeInput { Type = 0, Data = new NativeInputUnion { Mouse = new NativeMouseInput { Flags = 0x0004 } } }
+        };
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
+        if (sent == inputs.Length) return;
+
+        if (sent > 0) SendMouseTarget("Left mouse button", false);
+        SetStatus("Windows could not inject the left click.");
+    }
+
     // MOUSEEVENTF_WHEEL; 120 = one notch forward (up). Smaller amounts are fine and give smooth scrolling.
     static void SendMouseWheel(int amount) => mouse_event(0x0800, 0, 0, unchecked((uint)amount), UIntPtr.Zero);
 
@@ -1680,6 +1740,33 @@ public sealed class MainForm : Form
 
     [DllImport("user32.dll")]
     static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern uint SendInput(uint cInputs, NativeInput[] pInputs, int cbSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct NativeInput
+    {
+        public uint Type;
+        public NativeInputUnion Data;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct NativeInputUnion
+    {
+        [FieldOffset(0)] public NativeMouseInput Mouse;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct NativeMouseInput
+    {
+        public int Dx;
+        public int Dy;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public UIntPtr ExtraInfo;
+    }
 
     // ── bindings & catalog ───────────────────────────────────────────────────────────────────
     // The base-layer action for a source: the user's choice, else the default.

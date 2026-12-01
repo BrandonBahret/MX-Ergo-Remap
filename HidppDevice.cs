@@ -27,6 +27,7 @@ public sealed class HidppDevice : IDisposable
     const ushort PointerSpeedFeature = 0x2205; // device-side pointer-motion scaling
     const byte SetPointerSpeedFunction = 0x11;  // function 1, software ID 1
     const ushort BatteryStatusFeature = 0x1000;
+    const int IdleReconnectMs = 5 * 60 * 1000;
     // The event carries one signed byte per notch (+1 / -1). HID convention says positive = scroll up, but that has
     // NOT been verified on this unit. If scroll up/down feel swapped, change this to -1.
     const int WheelUpSign = 1;
@@ -591,7 +592,18 @@ public sealed class HidppDevice : IDisposable
         byte[] buffer = new byte[20];
         while (!token.IsCancellationRequested)
         {
-            int read = await io.ReadAsync(buffer.AsMemory(0, buffer.Length), token);
+            using var idleTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            idleTimeout.CancelAfter(IdleReconnectMs);
+            int read;
+            try
+            {
+                read = await io.ReadAsync(buffer.AsMemory(0, buffer.Length), idleTimeout.Token);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                SetStage("No HID++ reports received for five minutes; reconnecting to the receiver...");
+                return;
+            }
             if (read <= 0) break;
             if (read < 4 || buffer[0] != 0x11 || buffer[1] != 0x01) continue;
             if (TryCompleteAck(buffer, read)) continue;
