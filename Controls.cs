@@ -169,6 +169,64 @@ internal sealed class FooterBar : Surface
     }
 }
 
+internal sealed class BatteryIndicator : Surface
+{
+    int? percentage;
+    bool connected, charging;
+
+    public BatteryIndicator() => Height = UI.Px(56);
+
+    public void SetConnected(bool value)
+    {
+        connected = value;
+        if (!value) { percentage = null; charging = false; }
+        Invalidate();
+    }
+
+    public void SetBatteryStatus(int? value, bool isCharging)
+    {
+        if (value is >= 0 and <= 100) percentage = value;
+        charging = isCharging;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        Smooth(g);
+        g.Clear(Backdrop);
+
+        Color iconColor = !connected ? UI.TextFaint : charging ? UI.Good : UI.TextDim;
+        var body = new RectangleF(UI.Px(4), (Height - UI.Px(14)) / 2f, UI.Px(22), UI.Px(14));
+        using (var outline = new Pen(iconColor, UI.F(1.3f)))
+        using (var path = UI.RoundRect(body, UI.F(2)))
+            g.DrawPath(outline, path);
+
+        var inner = new RectangleF(body.X + UI.Px(2), body.Y + UI.Px(2), body.Width - UI.Px(4), body.Height - UI.Px(4));
+        if (connected && percentage is int level && level > 0)
+        {
+            var fill = new RectangleF(inner.X, inner.Y, inner.Width * level / 100f, inner.Height);
+            using var brush = new SolidBrush(charging ? UI.Good : UI.Accent);
+            g.FillRectangle(brush, fill);
+        }
+
+        var terminal = new RectangleF(body.Right + UI.Px(1), body.Y + UI.Px(4), UI.Px(3), UI.Px(6));
+        using (var brush = new SolidBrush(iconColor))
+            g.FillRectangle(brush, terminal);
+
+        int textX = UI.Px(36);
+        int textWidth = Math.Max(0, Width - textX - UI.Px(6));
+        string value = connected && percentage.HasValue ? $"{percentage.Value}%" : "--";
+        string state = !connected ? "Not connected" : charging ? "Charging" : percentage.HasValue ? "On battery" : "Unavailable";
+        UI.DrawText(g, "Battery", UI.Fnt(9f, true), UI.TextDim,
+            new Rectangle(textX, UI.Px(9), textWidth, UI.Px(17)));
+        UI.DrawText(g, value, UI.Fnt(9.5f, true), connected ? UI.Text : UI.TextFaint,
+            new Rectangle(textX, UI.Px(8), textWidth, UI.Px(17)), TextFormatFlags.Right);
+        UI.DrawText(g, state, UI.Fnt(8.5f), connected && charging ? UI.Good : UI.TextFaint,
+            new Rectangle(textX, UI.Px(27), textWidth, UI.Px(16)));
+    }
+}
+
 // ───────────────────────────── containers ─────────────────────────────
 
 internal sealed class Card : Surface

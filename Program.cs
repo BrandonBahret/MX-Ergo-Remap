@@ -81,6 +81,7 @@ public sealed class MainForm : Form
 
     ConnectionBadge badge = null!;
     ToggleSwitch remapSwitch = null!;
+    BatteryIndicator batteryIndicator = null!;
     FooterBar footer = null!;
     NavItem navButtons = null!, navPointScroll = null!, navActions = null!, navSettings = null!;
     Control buttonsScreen = null!, pointScrollScreen = null!, actionsScreen = null!, settingsScreen = null!;
@@ -147,6 +148,7 @@ public sealed class MainForm : Form
             {
                 badge.State = connected ? BadgeState.Connected : BadgeState.Disconnected;
                 badge.Text = connected ? "Connected" : "Not connected";
+                batteryIndicator.SetConnected(connected);
                 if (!connected) ReleaseAllHeldTargets();
                 else
                 {
@@ -165,6 +167,11 @@ public sealed class MainForm : Form
                 if (!configuredPointerSpeed.HasValue)
                     UpdatePointerSpeedDisplay(PointerSpeedPercentFromRaw(raw));
             }));
+        };
+        hidpp.BatteryStatusChanged += (percentage, charging) =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            BeginInvoke(new Action(() => batteryIndicator.SetBatteryStatus(percentage, charging)));
         };
         hidpp.DiagnosticChanged += message =>
         {
@@ -353,10 +360,20 @@ public sealed class MainForm : Form
         body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(212)));
         body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        var side = new FlowLayoutPanel
+        var side = new BufferedTable
+        {
+            Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1,
+            Padding = new Padding(UI.Px(16), UI.Px(20), UI.Px(12), UI.Px(8)),
+            Margin = Padding.Empty, BackColor = UI.Bg
+        };
+        side.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        side.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        side.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(64)));
+
+        var nav = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false,
-            Padding = new Padding(UI.Px(16), UI.Px(20), UI.Px(12), 0), Margin = Padding.Empty, BackColor = UI.Bg
+            Padding = Padding.Empty, Margin = Padding.Empty, BackColor = UI.Bg
         };
         navButtons = new NavItem("Buttons", Glyph.Mouse) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
         navPointScroll = new NavItem("Point and scroll", Glyph.Mouse) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
@@ -366,10 +383,14 @@ public sealed class MainForm : Form
         navPointScroll.Click += (_, _) => ShowScreen("Point and scroll");
         navActions.Click += (_, _) => ShowScreen("Actions");
         navSettings.Click += (_, _) => ShowScreen("Settings");
-        side.Controls.Add(navButtons);
-        side.Controls.Add(navPointScroll);
-        side.Controls.Add(navActions);
-        side.Controls.Add(navSettings);
+        nav.Controls.Add(navButtons);
+        nav.Controls.Add(navPointScroll);
+        nav.Controls.Add(navActions);
+        nav.Controls.Add(navSettings);
+
+        batteryIndicator = new BatteryIndicator { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        side.Controls.Add(nav, 0, 0);
+        side.Controls.Add(batteryIndicator, 0, 1);
 
         buttonsScreen = BuildButtonsScreen();
         pointScrollScreen = BuildPointScrollScreen();

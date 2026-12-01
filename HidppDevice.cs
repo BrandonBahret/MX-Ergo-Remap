@@ -9,8 +9,8 @@ using System.Threading.Tasks;
 namespace ErgoControl;
 
 /// <summary>
-/// MX Ergo HID++ transport. It only opens the Logitech receiver's vendor HID
-/// collection (usage page FF00, usage 0002), never a system-wide mouse hook.
+/// MX Ergo HID++ transport. It opens only the Logitech receiver's short and long
+/// vendor HID collections (usage page FF00, usages 0001 and 0002), never a system-wide mouse hook.
 ///
 /// Threading model: after initialization the event-reader loop is the ONLY code that
 /// reads from the HID stream. Runtime commands (SetInterceptionAsync) write under
@@ -26,6 +26,7 @@ public sealed class HidppDevice : IDisposable
     const byte SetWheelModeFunction = 0x11;    // function 1 (set mode: 1 = HID++ events, 0 = native), software ID 1
     const ushort PointerSpeedFeature = 0x2205; // device-side pointer-motion scaling
     const byte SetPointerSpeedFunction = 0x11;  // function 1, software ID 1
+    const ushort BatteryStatusFeature = 0x1000;
     // The event carries one signed byte per notch (+1 / -1). HID convention says positive = scroll up, but that has
     // NOT been verified on this unit. If scroll up/down feel swapped, change this to -1.
     const int WheelUpSign = 1;
@@ -59,6 +60,9 @@ public sealed class HidppDevice : IDisposable
     FileStream? pointerSpeedStream;
     byte controlsIndex, hostIndex;
     byte pointerSpeedIndex;
+    byte batteryIndex;
+    int? batteryPercentage;
+    bool batteryCharging;
     volatile int pointerSpeedRaw = 0x0100;
     volatile bool connected;
     volatile bool disposed;
@@ -84,6 +88,7 @@ public sealed class HidppDevice : IDisposable
     public event Action<bool>? ConnectionChanged;
     public event Action<int, int>? HostChanged;
     public event Action<int>? PointerSpeedChanged;
+    public event Action<int?, bool>? BatteryStatusChanged;
     /// <summary>Signed wheel movement in notches; positive = scroll up. Only raised while diverted.</summary>
     public event Action<int>? WheelMoved;
     public event Action<string>? DiagnosticChanged;
@@ -105,6 +110,12 @@ public sealed class HidppDevice : IDisposable
 
     /// <summary>Device-side pointer scale in 8.8 fixed point; 256 is 1x.</summary>
     public int PointerSpeedRaw => pointerSpeedRaw;
+
+    public bool BatterySupported => connected && batteryIndex != 0;
+
+    public int? BatteryPercentage => batteryPercentage;
+
+    public bool IsCharging => batteryCharging;
 
     void SetStage(string message)
     {
@@ -438,6 +449,7 @@ public sealed class HidppDevice : IDisposable
             HostChanged?.Invoke(hostReply[4], hostReply[5]);
 
         await InitializePointerSpeedAsync(io, pointerSpeedStream, token);
+        await InitializeBatteryAsync(io, token);
         await InitializeWheelAsync(io, token);
 
         // Configure all six controls. Acknowledgements are read here because the event reader
@@ -490,6 +502,35 @@ public sealed class HidppDevice : IDisposable
         pointerSpeedIndex = index;
         pointerSpeedRaw = raw;
         PointerSpeedChanged?.Invoke(raw);
+    }
+
+    async Task InitializeBatteryAsync(FileStream io, CancellationToken token)
+    {
+        batteryIndex = 0;
+        batteryPercentage = null;
+        batteryCharging = false;
+
+        var find = NewReport(); find[2] = 0x00; find[3] = 0x01;
+        find[4] = (byte)(BatteryStatusFeature >> 8); find[5] = (byte)(BatteryStatusFeature & 0xFF);
+        await WriteReportAsync(io, find, token);
+        var found = await ReadMatchingAsync(io, token, 1200,
+            r => r[0] == 0x11 && r[1] == 0x01 && ((r[2] == 0x00 && r[3] == 0x01) || (r[2] == 0xFF && r[3] == 0x00)));
+        if (found == null || found[2] == 0xFF || found[4] == 0) return;
+
+        byte index = found[4];
+        batteryIndex = index;
+        var query = NewReport(); query[2] = index; query[3] = 0x01;
+        await WriteReportAsync(io, query, token);
+        var reply = await ReadMatchingAsync(io, token, 1200,
+            r => r[0] == 0x11 && r[1] == 0x01 &&
+                 ((r[2] == index && r[3] == 0x01) || (r[2] == 0xFF && r[3] == index)),
+            r =>
+            {
+                if (r[0] == 0x11 && r[1] == 0x01 && r[2] == index && r[3] == 0x00)
+                    ProcessBatteryStatus(r, r.Length);
+            });
+        if (reply == null || reply[2] == 0xFF) return;
+        ProcessBatteryStatus(reply, reply.Length);
     }
 
     // Optional step: a device without feature 0x2130 simply can't have its wheel rebound.
@@ -554,6 +595,11 @@ public sealed class HidppDevice : IDisposable
             if (read <= 0) break;
             if (read < 4 || buffer[0] != 0x11 || buffer[1] != 0x01) continue;
             if (TryCompleteAck(buffer, read)) continue;
+            if (batteryIndex != 0 && buffer[2] == batteryIndex && buffer[3] == 0x00)
+            {
+                ProcessBatteryStatus(buffer, read);
+                continue;
+            }
             if (wheelIndex != 0 && buffer[2] == wheelIndex && buffer[3] == 0x00) { ProcessWheel(buffer, read); continue; }
             if (buffer[2] != controlsIndex || buffer[3] != 0x00) continue;
             ProcessSnapshot(buffer, read);
@@ -567,6 +613,17 @@ public sealed class HidppDevice : IDisposable
         int delta = (sbyte)b[4];
         if (delta == 0) return;
         WheelMoved?.Invoke(delta * WheelUpSign);
+    }
+
+    void ProcessBatteryStatus(byte[] report, int read)
+    {
+        if (read < 7 || report[6] > 1) return;
+        bool charging = report[6] == 0x01;
+        byte level = report[4];
+        if (level <= 100 && !(charging && level == 0))
+            batteryPercentage = level;
+        batteryCharging = charging;
+        BatteryStatusChanged?.Invoke(batteryPercentage, batteryCharging);
     }
 
     // Diverted-buttons event: bytes 4..11 hold up to four big-endian CIDs = everything currently held.
