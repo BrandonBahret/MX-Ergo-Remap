@@ -79,10 +79,16 @@ public sealed class MainForm : Form
     ItemList sheetList = null!;
 
     ItemList libraryList = null!;
+    TextField librarySearch = null!;
     TextField nameField = null!, shortcutField = null!;
     Segmented typeSeg = null!, targetSeg = null!, layerSeg = null!;
+    Segmented libraryScope = null!;
     TextLabel layerHint = null!;
     TextLabel targetLabel = null!, note = null!;
+    TextLabel libraryCount = null!;
+    Btn saveActionButton = null!, cancelActionButton = null!, recordShortcutButton = null!;
+    string? editingActionName;
+    bool recordingShortcut;
 
     public MainForm()
     {
@@ -552,7 +558,7 @@ public sealed class MainForm : Form
         grid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(92)));
         grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var heading = new Heading { Title = "Actions", Subtitle = "Create your own actions and see everything you can assign to a button.", Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var heading = new Heading { Title = "Actions", Subtitle = "Create reusable actions; select one in the library to edit it.", Dock = DockStyle.Fill, Margin = Padding.Empty };
         grid.Controls.Add(heading, 0, 0);
         grid.SetColumnSpan(heading, 2);
         grid.Controls.Add(BuildNewActionCard(), 0, 1);
@@ -566,7 +572,7 @@ public sealed class MainForm : Form
         var t = Column(UI.Surface);
         var label = UI.TextDim;
 
-        AddRow(t, new TextLabel("New custom action", 12f, true), 38);
+        AddRow(t, new TextLabel("Create a custom action", 12f, true), 38);
 
         AddRow(t, new TextLabel("Name", 9f, true, label), 28);
         nameField = new TextField(null, "e.g. Drag click");
@@ -583,10 +589,25 @@ public sealed class MainForm : Form
 
         var swap = new Panel { BackColor = UI.Surface };
         targetSeg = new Segmented { Items = new[] { "Left", "Right", "Middle" }, Dock = DockStyle.Top };
-        shortcutField = new TextField(null, "Ctrl + Shift + S") { Dock = DockStyle.Top, Visible = false };
+        shortcutField = new TextField(null, "e.g. Ctrl + Shift + S") { Dock = DockStyle.Fill, Visible = false };
         shortcutField.ValueChanged += (_, _) => UpdateNewActionForm();
+        shortcutField.InputKeyDown += (_, e) => CaptureShortcutKey(e);
+        recordShortcutButton = new Btn("Record", BtnKind.Secondary) { AutoFit = false, Width = UI.Px(82), Dock = DockStyle.Fill, Visible = false };
+        recordShortcutButton.Click += (_, _) =>
+        {
+            recordingShortcut = true;
+            recordShortcutButton.Text = "Listening";
+            shortcutField.FocusInput();
+            ShowNote("Press the key or key combination to record it. Press Escape to cancel.", UI.TextDim);
+        };
+        var shortcutEntry = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2, BackColor = UI.Surface };
+        shortcutEntry.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        shortcutEntry.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(88)));
+        shortcutEntry.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        shortcutEntry.Controls.Add(shortcutField, 0, 0);
+        shortcutEntry.Controls.Add(recordShortcutButton, 1, 0);
         swap.Controls.Add(targetSeg);
-        swap.Controls.Add(shortcutField);
+        swap.Controls.Add(shortcutEntry);
         AddRow(t, swap, 46, new Padding(0, 0, 0, UI.Px(6)));
 
         note = new TextLabel("", 9f, false, UI.TextDim) { Wrap = true, AutoFit = false };
@@ -594,9 +615,18 @@ public sealed class MainForm : Form
 
         AddRow(t, new Panel { BackColor = UI.Surface }, 0);   // flexible spacer
 
-        var save = new Btn("Save action", BtnKind.Primary);
-        save.Click += (_, _) => SaveCustomAction();
-        AddRow(t, save, 40, null, false);
+        var editorButtons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false,
+            Margin = Padding.Empty, BackColor = UI.Surface
+        };
+        saveActionButton = new Btn("Save action", BtnKind.Primary);
+        saveActionButton.Click += (_, _) => SaveCustomAction();
+        cancelActionButton = new Btn("Cancel edit", BtnKind.Secondary) { Visible = false };
+        cancelActionButton.Click += (_, _) => ResetActionEditor();
+        editorButtons.Controls.Add(saveActionButton);
+        editorButtons.Controls.Add(cancelActionButton);
+        AddRow(t, editorButtons, 40);
 
         card.Controls.Add(t);
         UpdateNewActionForm();
@@ -607,15 +637,36 @@ public sealed class MainForm : Form
     {
         var card = new Card { Dock = DockStyle.Fill, Margin = new Padding(UI.Px(12), 0, UI.Px(32), UI.Px(32)), Padding = new Padding(UI.Px(10)) };
         var t = Column(UI.Surface);
-        AddRow(t, new TextLabel("Library", 12f, true) { PadLeft = UI.Px(12), AutoFit = false }, 48);
+        var titleRow = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2, BackColor = UI.Surface };
+        titleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        titleRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        titleRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        titleRow.Controls.Add(new TextLabel("Action library", 12f, true) { PadLeft = UI.Px(12), AutoFit = false }, 0, 0);
+        libraryCount = new TextLabel("", 8.5f, false, UI.TextFaint) { AutoFit = true, PadLeft = UI.Px(4) };
+        titleRow.Controls.Add(libraryCount, 1, 0);
+        AddRow(t, titleRow, 42);
 
-        libraryList = new ItemList { EmptyText = "No actions yet." };
+        librarySearch = new TextField(Glyph.Search, "Search actions, categories, or shortcuts");
+        librarySearch.ValueChanged += (_, _) => RefreshLibrary();
+        AddRow(t, librarySearch, 40, new Padding(UI.Px(6), 0, UI.Px(6), UI.Px(8)));
+
+        libraryScope = new Segmented { Items = new[] { "All", "Built-in", "My actions" } };
+        libraryScope.SelectedIndexChanged += (_, _) => RefreshLibrary();
+        AddRow(t, libraryScope, 40, new Padding(UI.Px(6), 0, UI.Px(6), UI.Px(8)));
+
+        libraryList = new ItemList { EmptyText = "No actions match your search." };
+        libraryList.RowClicked += row =>
+        {
+            if (row.Tag is string name && customActions.FirstOrDefault(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) is { } action)
+                EditCustomAction(action);
+        };
         libraryList.DeleteClicked += row =>
         {
             if (row.Tag is not string name) return;
-            customActions.RemoveAll(a => a.Name == name);
-            foreach (var key in bindings.Where(p => p.Value == name).Select(p => p.Key).ToList()) bindings.Remove(key);
-            foreach (var key in shiftBindings.Where(p => p.Value == name).Select(p => p.Key).ToList()) shiftBindings.Remove(key);
+            customActions.RemoveAll(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            foreach (var key in bindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) bindings.Remove(key);
+            foreach (var key in shiftBindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) shiftBindings.Remove(key);
+            if (editingActionName?.Equals(name, StringComparison.OrdinalIgnoreCase) == true) ResetActionEditor();
             SaveConfig();
             SyncWheelDiversion(false);
             RefreshLibrary();
@@ -627,21 +678,148 @@ public sealed class MainForm : Form
         return card;
     }
 
-    void RefreshLibrary() => libraryList.SetRows(BuildRows(null, "", true), true);
+    void RefreshLibrary()
+    {
+        if (libraryList == null) return;
+        var rows = BuildRows(editingActionName, librarySearch?.Value.Trim() ?? "", true, null, libraryScope?.SelectedIndex ?? 0);
+        libraryList.EmptyText = (librarySearch?.Value.Trim().Length ?? 0) > 0
+            ? "No actions match your search."
+            : libraryScope?.SelectedIndex == 2 ? "No custom actions yet." : "No actions available.";
+        int actionCount = rows.Count(row => row.Kind == RowKind.Item);
+        libraryCount.Text = actionCount == 1 ? "1 action" : $"{actionCount} actions";
+        libraryList.SetRows(rows, true);
+    }
 
     void UpdateNewActionForm()
     {
         bool keyboard = typeSeg.SelectedIndex == 2;
         targetSeg.Visible = !keyboard;
         shortcutField.Visible = keyboard;
+        recordShortcutButton.Visible = keyboard;
+        if (!keyboard && recordingShortcut) StopShortcutRecording();
         targetLabel.Text = keyboard ? "Shortcut" : "Mouse button";
-        note.ForeColor = UI.TextDim;
-        note.Text = typeSeg.SelectedIndex switch
+        if (!recordingShortcut)
         {
-            0 => "Keeps the mouse button pressed for as long as you hold the physical button. Good for dragging.",
-            1 => "Sends a single click each time you press the physical button.",
-            _ => "Use Ctrl, Shift, Alt or Win with a letter, number, F1–F24 or an arrow key. For example: Win + Shift + S."
+            note.ForeColor = UI.TextDim;
+            note.Text = typeSeg.SelectedIndex switch
+            {
+                0 => "Keeps the mouse button pressed for as long as you hold the physical button. Good for dragging.",
+                1 => "Sends a single click each time you press the physical button.",
+                _ => "Type a shortcut or record a key combination. Win shortcuts may need to be typed manually."
+            };
+        }
+    }
+
+    void CaptureShortcutKey(KeyEventArgs e)
+    {
+        if (!recordingShortcut) return;
+
+        e.Handled = true;
+        e.SuppressKeyPress = true;
+        if (e.KeyCode == Keys.Escape)
+        {
+            StopShortcutRecording();
+            ShowNote("Shortcut recording cancelled.", UI.TextDim);
+            return;
+        }
+        if (e.KeyCode is Keys.ControlKey or Keys.LControlKey or Keys.RControlKey or
+            Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey or
+            Keys.Menu or Keys.LMenu or Keys.RMenu)
+            return;
+        if (e.KeyCode is Keys.Back or Keys.Delete)
+        {
+            shortcutField.Value = "";
+            StopShortcutRecording();
+            ShowNote("Shortcut cleared.", UI.TextDim);
+            return;
+        }
+
+        string? key = ShortcutKeyName(e.KeyCode);
+        if (key == null)
+        {
+            ShowNote("That key cannot be recorded here. You can type its shortcut instead.", UI.Danger);
+            return;
+        }
+
+        var parts = new List<string>();
+        if (e.Control) parts.Add("Ctrl");
+        if (e.Alt) parts.Add("Alt");
+        if (e.Shift) parts.Add("Shift");
+        parts.Add(key);
+        shortcutField.Value = string.Join(" + ", parts);
+        StopShortcutRecording();
+        ShowNote($"Recorded {shortcutField.Value}.", UI.Good);
+    }
+
+    static string? ShortcutKeyName(Keys key)
+    {
+        int value = (int)key;
+        if (value >= (int)Keys.A && value <= (int)Keys.Z) return ((char)('A' + value - (int)Keys.A)).ToString();
+        if (value >= (int)Keys.D0 && value <= (int)Keys.D9) return ((char)('0' + value - (int)Keys.D0)).ToString();
+        if (value >= (int)Keys.NumPad0 && value <= (int)Keys.NumPad9) return ((char)('0' + value - (int)Keys.NumPad0)).ToString();
+        if (value >= (int)Keys.F1 && value <= (int)Keys.F24) return "F" + (value - (int)Keys.F1 + 1);
+        return key switch
+        {
+            Keys.Tab => "Tab",
+            Keys.Enter => "Enter",
+            Keys.Escape => "Esc",
+            Keys.Space => "Space",
+            Keys.Back => "Backspace",
+            Keys.Delete => "Delete",
+            Keys.Insert => "Insert",
+            Keys.Home => "Home",
+            Keys.End => "End",
+            Keys.PageUp => "PageUp",
+            Keys.PageDown => "PageDown",
+            Keys.Left => "Left",
+            Keys.Up => "Up",
+            Keys.Right => "Right",
+            Keys.Down => "Down",
+            Keys.PrintScreen => "PrintScreen",
+            _ => null
         };
+    }
+
+    void StopShortcutRecording()
+    {
+        recordingShortcut = false;
+        if (recordShortcutButton != null) recordShortcutButton.Text = "Record";
+    }
+
+    void EditCustomAction(CustomAction action)
+    {
+        editingActionName = action.Name;
+        nameField.Value = action.Name;
+        typeSeg.SelectedIndex = action.Type;
+        shortcutField.Value = action.Shortcut ?? "";
+        int targetIndex = Array.IndexOf(TargetNames, action.MouseTarget);
+        targetSeg.SelectedIndex = targetIndex >= 0 ? targetIndex : 0;
+        StopShortcutRecording();
+        UpdateNewActionForm();
+        UpdateEditorButtons();
+        ShowNote($"Editing “{action.Name}”. Save to update its existing button assignments.", UI.TextDim);
+        RefreshLibrary();
+    }
+
+    void ResetActionEditor()
+    {
+        StopShortcutRecording();
+        editingActionName = null;
+        nameField.Value = "";
+        shortcutField.Value = "";
+        typeSeg.SelectedIndex = 0;
+        targetSeg.SelectedIndex = 0;
+        note.ForeColor = UI.TextDim;
+        UpdateNewActionForm();
+        UpdateEditorButtons();
+        RefreshLibrary();
+    }
+
+    void UpdateEditorButtons()
+    {
+        if (saveActionButton == null) return;
+        saveActionButton.Text = editingActionName == null ? "Save action" : "Update action";
+        cancelActionButton.Visible = editingActionName != null;
     }
 
     void ShowNote(string text, Color color)
@@ -657,6 +835,13 @@ public sealed class MainForm : Form
 
         if (name.Length == 0) { ShowNote("Give the action a name first.", UI.Danger); nameField.FocusInput(); return; }
         if (actions.ContainsKey(name)) { ShowNote($"“{name}” is already a built-in action. Pick another name.", UI.Danger); nameField.FocusInput(); return; }
+        if (customActions.Any(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase) &&
+                                   !a.Name.Equals(editingActionName, StringComparison.OrdinalIgnoreCase)))
+        {
+            ShowNote($"“{name}” already exists. Pick another name.", UI.Danger);
+            nameField.FocusInput();
+            return;
+        }
 
         string? mouse = null, key = null;
         if (type == 2)
@@ -666,22 +851,40 @@ public sealed class MainForm : Form
         }
         else mouse = TargetNames[Math.Max(0, targetSeg.SelectedIndex)];
 
-        customActions.RemoveAll(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        string? previousName = editingActionName;
+        if (previousName != null && !previousName.Equals(name, StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var binding in bindings.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
+                bindings[binding.Key] = name;
+            foreach (var binding in shiftBindings.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
+                shiftBindings[binding.Key] = name;
+        }
+        customActions.RemoveAll(a => a.Name.Equals(previousName ?? name, StringComparison.OrdinalIgnoreCase));
         customActions.Add(new CustomAction(name, type, mouse, key));
+        if (previousName == null)
+        {
+            nameField.Value = "";
+            shortcutField.Value = "";
+        }
+        else editingActionName = name;
         SaveConfig();
 
-        nameField.Value = "";
-        shortcutField.Value = "";
-        ShowNote($"Saved “{name}”. You can now assign it to any button.", UI.Good);
+        StopShortcutRecording();
+        ShowNote(previousName == null
+            ? $"Saved “{name}”. Select it on the Buttons page to assign it."
+            : $"Updated “{name}”. Existing button assignments are preserved.", UI.Good);
+        UpdateEditorButtons();
         RefreshLibrary();
     }
 
     // ── shared list content ──────────────────────────────────────────────────────────────────
     // forSource is set when the list is for assigning a button (not the library): it hides actions that make no
     // sense there and, on the shift layer, adds the "Same as base layer" row.
-    List<ListRow> BuildRows(string? selectedName, string filter, bool deletable, string? forSource = null)
+    List<ListRow> BuildRows(string? selectedName, string filter, bool deletable, string? forSource = null, int libraryScopeIndex = 0)
     {
         var all = actions.Values.Concat(customActions.Select(c => c.ToDef())).ToList();
+        if (deletable && libraryScopeIndex == 1) all.RemoveAll(a => a.Category == "Custom actions");
+        else if (deletable && libraryScopeIndex == 2) all.RemoveAll(a => a.Category != "Custom actions");
         if (forSource != null)
         {
             // A layer switch needs a diverted button that has a press and a release: not the wheel, not left/right click.
