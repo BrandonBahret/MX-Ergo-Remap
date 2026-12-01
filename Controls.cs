@@ -738,36 +738,155 @@ internal sealed class WheelRedirector : IMessageFilter
 
 // ───────────────────────────── mouse diagram ─────────────────────────────
 
-/// <summary>
-/// The MX Ergo photo with a card per control. Each card is joined to a dot on the actual button by a
-/// leader line, so nothing floats. Dot positions are in the photo's 742 x 960 pixel space (see Spots).
-/// </summary>
+/// <summary>The MX Ergo with its controls arranged around the mouse in functional groups.</summary>
 internal sealed class MouseView : Surface
 {
     const float ImgW = 742f, ImgH = 960f;
+    const float MouseWidthMm = 99.8f, MouseHeightMm = 132.5f;
+    static readonly Color TiltAccent = Color.FromArgb(76, 190, 238);
 
-    sealed record Spot(string Name, float X, float Y, bool CardOnLeft);
+    sealed record Spot(string Name, float X, float Y, string Group, PointF[]? Outline = null);
 
-    // Where each control sits on front.png. If a dot looks off on your copy of the image, nudge it here.
+    // Button positions are in front.png's 742 x 960 pixel space.
     static readonly Spot[] Spots =
     {
-        new("Forward",          192,  95, true),
-        new("Left click",       295, 152, true),
-        new("Wheel tilt left",  338, 173, true),
-        new("Scroll down",      390, 164, true),
-        new("Back",             194, 207, true),
-        new("Scroll up",        390, 108, false),
-        new("Middle button",    390, 136, false),
-        new("Right click",      486, 152, false),
-        new("Wheel tilt right", 442, 173, false),
-        new("Precision Mode",   390, 323, false),
+        new("Forward",          200, 110, "Nav buttons", new[]
+        {
+            new PointF(212.12f, 155.75f), new PointF(206.62f, 155.75f), new PointF(202.38f, 155),
+            new PointF(197.38f, 153), new PointF(194.38f, 151), new PointF(192, 148.62f),
+            new PointF(189.75f, 145.88f), new PointF(187.5f, 141.62f), new PointF(186, 135.88f),
+            new PointF(185.75f, 130.38f), new PointF(185.75f, 89.88f), new PointF(187, 83.12f),
+            new PointF(189, 79.12f), new PointF(191, 76.12f), new PointF(195.12f, 72.25f),
+            new PointF(198.88f, 70), new PointF(202.88f, 68.5f), new PointF(207.38f, 67.5f),
+            new PointF(213.38f, 67.25f), new PointF(214, 68.88f), new PointF(213.5f, 104.62f),
+            new PointF(214.5f, 154.12f), new PointF(213.88f, 155.5f)
+        }),
+        new("Back",             200, 229, "Nav buttons", new[]
+        {
+            new PointF(214.88f, 277), new PointF(209.88f, 276.75f), new PointF(207.12f, 276),
+            new PointF(202.12f, 273.5f), new PointF(198.88f, 270.75f), new PointF(196, 267.38f),
+            new PointF(194.25f, 264.62f), new PointF(192.5f, 260.38f), new PointF(191.5f, 255.62f),
+            new PointF(190.75f, 243.12f), new PointF(189.5f, 209.12f), new PointF(189.75f, 199.88f),
+            new PointF(190.5f, 196.38f), new PointF(193, 190.88f), new PointF(195, 188.12f),
+            new PointF(198.88f, 184.25f), new PointF(202.12f, 182.25f), new PointF(206.88f, 180.75f),
+            new PointF(213.12f, 180.25f), new PointF(214.38f, 179.75f), new PointF(215.5f, 179.88f),
+            new PointF(216.25f, 182.38f), new PointF(217.5f, 226.62f), new PointF(219.75f, 269.38f),
+            new PointF(219.75f, 274.38f), new PointF(219, 276.12f), new PointF(218.62f, 276.5f),
+            new PointF(215.62f, 276.5f)
+        }),
+        new("Precision Mode",   179, 535, "Precision mode"),
+        new("Left click",       292, 190, "Click buttons", new[]
+        {
+            new PointF(365.62f, 414.25f), new PointF(358.88f, 412.5f), new PointF(346.12f, 408.25f),
+            new PointF(309.88f, 395.5f), new PointF(278.88f, 385.25f), new PointF(250.62f, 374.5f),
+            new PointF(242.12f, 369.75f), new PointF(239.12f, 367.5f), new PointF(234, 362.38f),
+            new PointF(230, 357.12f), new PointF(226, 349.12f), new PointF(223.5f, 340.38f),
+            new PointF(222.25f, 330.38f), new PointF(220.5f, 299.38f), new PointF(220, 281.62f),
+            new PointF(219.75f, 278.88f), new PointF(218.75f, 276.38f), new PointF(219.75f, 274.38f),
+            new PointF(219.75f, 269.38f), new PointF(217.5f, 226.62f), new PointF(216.25f, 182.38f),
+            new PointF(215.5f, 180.38f), new PointF(215.75f, 177.88f), new PointF(215, 161.88f),
+            new PointF(214.75f, 158.12f), new PointF(214, 155.88f), new PointF(214.5f, 154.12f),
+            new PointF(214.5f, 149.12f), new PointF(213.5f, 104.62f), new PointF(214, 68.88f),
+            new PointF(213.5f, 67.12f), new PointF(214, 63.38f), new PointF(214.5f, 36.12f),
+            new PointF(215.5f, 34.88f), new PointF(215.5f, 31.62f), new PointF(216.12f, 31),
+            new PointF(229.12f, 25.75f), new PointF(243.62f, 21.25f), new PointF(252.12f, 19.25f),
+            new PointF(253.38f, 18.5f), new PointF(285.88f, 11), new PointF(309.38f, 7),
+            new PointF(322.62f, 5.25f), new PointF(330.12f, 4.75f), new PointF(333.62f, 4),
+            new PointF(336.88f, 4), new PointF(342.62f, 3), new PointF(371.88f, 1),
+            new PointF(392.38f, 1), new PointF(393.25f, 1.88f), new PointF(393, 9.62f),
+            new PointF(393.88f, 10.5f), new PointF(395.5f, 11.12f), new PointF(395.5f, 113.88f),
+            new PointF(391.12f, 114), new PointF(385.62f, 115.25f), new PointF(379.62f, 118),
+            new PointF(377.38f, 119.5f), new PointF(373.25f, 123.12f), new PointF(370.25f, 126.88f),
+            new PointF(367.5f, 131.88f), new PointF(366.25f, 135.38f), new PointF(365.25f, 140.62f),
+            new PointF(365.25f, 225.88f), new PointF(366.25f, 231.12f), new PointF(367.5f, 234.62f),
+            new PointF(370.75f, 240.38f), new PointF(374.62f, 244.75f), new PointF(379.62f, 248.5f),
+            new PointF(384.88f, 251), new PointF(389.62f, 252.25f), new PointF(395.5f, 252.88f),
+            new PointF(395.5f, 285.62f), new PointF(396, 287.12f), new PointF(395.38f, 287.75f),
+            new PointF(391.88f, 287.75f), new PointF(385.62f, 289.5f), new PointF(381.12f, 291.75f),
+            new PointF(378.12f, 294), new PointF(374.5f, 297.62f), new PointF(372.25f, 300.62f),
+            new PointF(370.5f, 303.62f), new PointF(368, 309.88f), new PointF(367, 316.38f),
+            new PointF(367.25f, 409.62f), new PointF(366.5f, 413.12f)
+        }),
+        new("Middle button",    395, 183, "Click buttons"),
+        new("Right click",      494, 190, "Click buttons", new[]
+        {
+            new PointF(429.12f, 421.5f), new PointF(425.38f, 421), new PointF(424.5f, 417.38f),
+            new PointF(425, 397.12f), new PointF(425.25f, 317.62f), new PointF(424.25f, 308.88f),
+            new PointF(421.5f, 301.62f), new PointF(419.25f, 298.38f), new PointF(415.38f, 294.5f),
+            new PointF(411.62f, 291.75f), new PointF(406.88f, 289.5f), new PointF(401.88f, 288),
+            new PointF(396.12f, 287.25f), new PointF(395.5f, 285.62f), new PointF(395.5f, 252.62f),
+            new PointF(400.12f, 252.25f), new PointF(404.88f, 251), new PointF(408.88f, 249.25f),
+            new PointF(414.88f, 245), new PointF(418.25f, 241.38f), new PointF(420.5f, 238.12f),
+            new PointF(423, 232.62f), new PointF(424.5f, 226.12f), new PointF(424.5f, 140.38f),
+            new PointF(423.75f, 136.12f), new PointF(420.5f, 128.38f), new PointF(417, 123.62f),
+            new PointF(413.38f, 120.25f), new PointF(408.38f, 117), new PointF(404.88f, 115.5f),
+            new PointF(400.12f, 114.25f), new PointF(395.5f, 113.88f), new PointF(395.5f, 11.12f),
+            new PointF(396.75f, 10.38f), new PointF(396.75f, 3.12f), new PointF(397.88f, 2.25f),
+            new PointF(399.12f, 2), new PointF(401.38f, 2.25f), new PointF(402.38f, 3),
+            new PointF(408.12f, 4.25f), new PointF(425.88f, 11), new PointF(457.62f, 25.25f),
+            new PointF(475.38f, 34.25f), new PointF(486.88f, 40.5f), new PointF(499.88f, 48.5f),
+            new PointF(504.12f, 50.5f), new PointF(507.62f, 53), new PointF(512.88f, 55.5f),
+            new PointF(517.88f, 59.5f), new PointF(533.88f, 69.75f), new PointF(537.62f, 72.75f),
+            new PointF(539.38f, 73.5f), new PointF(541.62f, 75.5f), new PointF(556.88f, 85.75f),
+            new PointF(558.75f, 88.62f), new PointF(559, 93.38f), new PointF(559.88f, 94.25f),
+            new PointF(560.62f, 94), new PointF(561, 94.62f), new PointF(564, 117.88f),
+            new PointF(564.5f, 126.88f), new PointF(565, 128.88f), new PointF(565.5f, 137.12f),
+            new PointF(566, 138.38f), new PointF(566, 142.12f), new PointF(568.5f, 166.88f),
+            new PointF(570.25f, 193.88f), new PointF(571.75f, 227.88f), new PointF(571.75f, 298.12f),
+            new PointF(570.25f, 329.88f), new PointF(569.75f, 332.38f), new PointF(569.75f, 337.88f),
+            new PointF(567.5f, 366.12f), new PointF(565, 381.38f), new PointF(563.5f, 386.88f),
+            new PointF(561.75f, 390.88f), new PointF(557.75f, 396.62f), new PointF(552.12f, 402),
+            new PointF(546.12f, 405.75f), new PointF(536.88f, 409), new PointF(501.88f, 413.75f)
+        }),
+        new("Scroll up",        395, 145, "Vertical scroll"),
+        new("Scroll down",      395, 220, "Vertical scroll"),
+        new("Wheel tilt left",  338, 173, "Scroll tilt", new[]
+        {
+            new PointF(324, 162), new PointF(324.26f, 159.05f), new PointF(325.03f, 156.19f),
+            new PointF(326.28f, 153.5f), new PointF(327.98f, 151.07f), new PointF(330.07f, 148.98f),
+            new PointF(332.5f, 147.28f), new PointF(335.19f, 146.03f), new PointF(338.05f, 145.26f),
+            new PointF(341, 145), new PointF(343.95f, 145.26f), new PointF(346.81f, 146.03f),
+            new PointF(349.5f, 147.28f), new PointF(351.93f, 148.98f), new PointF(354.02f, 151.07f),
+            new PointF(355.72f, 153.5f), new PointF(356.97f, 156.19f), new PointF(357.74f, 159.05f),
+            new PointF(358, 162), new PointF(358, 190), new PointF(357.74f, 192.95f),
+            new PointF(356.97f, 195.81f), new PointF(355.72f, 198.5f), new PointF(354.02f, 200.93f),
+            new PointF(351.93f, 203.02f), new PointF(349.5f, 204.72f), new PointF(346.81f, 205.97f),
+            new PointF(343.95f, 206.74f), new PointF(341, 207), new PointF(338.05f, 206.74f),
+            new PointF(335.19f, 205.97f), new PointF(332.5f, 204.72f), new PointF(330.07f, 203.02f),
+            new PointF(327.98f, 200.93f), new PointF(326.28f, 198.5f), new PointF(325.03f, 195.81f),
+            new PointF(324.26f, 192.95f), new PointF(324, 190)
+        }),
+        new("Wheel tilt right", 442, 173, "Scroll tilt", new[]
+        {
+            new PointF(432.5f, 166.5f), new PointF(432.76f, 163.55f), new PointF(433.53f, 160.69f),
+            new PointF(434.78f, 158), new PointF(436.48f, 155.57f), new PointF(438.57f, 153.48f),
+            new PointF(441, 151.78f), new PointF(443.69f, 150.53f), new PointF(446.55f, 149.76f),
+            new PointF(449.5f, 149.5f), new PointF(452.45f, 149.76f), new PointF(455.31f, 150.53f),
+            new PointF(458, 151.78f), new PointF(460.43f, 153.48f), new PointF(462.52f, 155.57f),
+            new PointF(464.22f, 158), new PointF(465.47f, 160.69f), new PointF(466.24f, 163.55f),
+            new PointF(466.5f, 166.5f), new PointF(466.5f, 194.5f), new PointF(466.24f, 197.45f),
+            new PointF(465.47f, 200.31f), new PointF(464.22f, 203), new PointF(462.52f, 205.43f),
+            new PointF(460.43f, 207.52f), new PointF(458, 209.22f), new PointF(455.31f, 210.47f),
+            new PointF(452.45f, 211.24f), new PointF(449.5f, 211.5f), new PointF(446.55f, 211.24f),
+            new PointF(443.69f, 210.47f), new PointF(441, 209.22f), new PointF(438.57f, 207.52f),
+            new PointF(436.48f, 205.43f), new PointF(434.78f, 203), new PointF(433.53f, 200.31f),
+            new PointF(432.76f, 197.45f), new PointF(432.5f, 194.5f)
+        }),
     };
+    static readonly Spot[] RegionSpots = Spots
+        .Where(s => s.Outline != null)
+        .OrderBy(s => OutlineArea(s.Outline!))
+        .ToArray();
 
     Image? image;
     string? hot, selected;
+    PointF cursorPosition;
+    bool hasCursorPosition;
     RectangleF imageRect;
     readonly Dictionary<string, RectangleF> cards = new();
     readonly Dictionary<string, PointF> dots = new();
+    readonly Dictionary<string, GraphicsPath> targetRegionPaths = new();
+    readonly List<(string Title, RectangleF Bounds, TextFormatFlags Align)> groupHeaders = new();
 
     public Func<string, string>? MappingText { get; set; }
     /// <summary>True when a card's mapping is inherited rather than set on this layer; it is drawn dimmed.</summary>
@@ -778,130 +897,115 @@ internal sealed class MouseView : Surface
 
     public MouseView()
     {
-        LoadImage();
+        image = LoadImage("front.png");
     }
 
-    void LoadImage()
+    static Image? LoadImage(string fileName)
     {
-        foreach (var path in new[] { Path.Combine(AppContext.BaseDirectory, "front.png"), Path.Combine(Environment.CurrentDirectory, "front.png") })
+        foreach (var path in new[] { Path.Combine(AppContext.BaseDirectory, fileName), Path.Combine(Environment.CurrentDirectory, fileName) })
         {
             try
             {
                 if (!File.Exists(path)) continue;
                 using var ms = new MemoryStream(File.ReadAllBytes(path));
                 using var src = Image.FromStream(ms);
-                image = new Bitmap(src);   // copy, so the file isn't locked and the stream can close
-                return;
+                return new Bitmap(src);   // copy, so the file isn't locked and the stream can close
             }
             catch { }
         }
+        return null;
     }
 
     protected override void OnResize(EventArgs e) { base.OnResize(e); RecomputeLayout(); }
+    protected override void OnDpiChangedAfterParent(EventArgs e) { base.OnDpiChangedAfterParent(e); RecomputeLayout(); }
 
     void RecomputeLayout()
     {
-        cards.Clear(); dots.Clear();
+        cards.Clear(); dots.Clear(); groupHeaders.Clear();
+        foreach (var path in targetRegionPaths.Values) path.Dispose();
+        targetRegionPaths.Clear();
         if (Width < 80 || Height < 80) return;
 
-        float margin = UI.F(24), gap = UI.F(28), cardH = UI.F(54);
-        float cardW = UI.Clamp(Width * 0.2f, UI.F(136), UI.F(188));
-        float availW = Width - 2 * (cardW + gap) - 2 * margin;
-        float availH = Height - 2 * margin;
+        float margin = UI.F(12), gap = UI.F(12), cardH = UI.F(44);
+        float headerH = UI.F(16), itemGap = UI.F(3);
+        float cardW = UI.Clamp(Width * 0.16f, UI.F(136), UI.F(188));
+        float topBand = headerH + itemGap + cardH + UI.F(10);
+        float availW = Width - 2 * (margin + cardW + gap);
+        float availH = Height - 2 * margin - topBand;
+        if (availW <= 0 || availH <= 0) return;
 
-        float scale = Math.Min(availW / ImgW, availH / ImgH);
-        // In a very narrow view let the photo slip under the cards rather than shrink to nothing.
-        scale = Math.Max(scale, Math.Min(availH / ImgH, Width * 0.38f / ImgW));
+        float maxW = MouseWidthMm / 25.4f * DeviceDpi;
+        float maxH = MouseHeightMm / 25.4f * DeviceDpi;
+        float scale = Math.Min(Math.Min(availW / ImgW, availH / ImgH), Math.Min(maxW / ImgW, maxH / ImgH));
         float w = ImgW * scale, h = ImgH * scale;
-        imageRect = new RectangleF((Width - w) / 2f, (Height - h) / 2f, w, h);
+        imageRect = new RectangleF((Width - w) / 2f, margin + topBand + (availH - h) / 2f, w, h);
 
         foreach (var s in Spots)
+        {
             dots[s.Name] = new PointF(imageRect.X + s.X / ImgW * w, imageRect.Y + s.Y / ImgH * h);
-
-        PlaceColumn(true, cardW, cardH, gap, margin);
-        PlaceColumn(false, cardW, cardH, gap, margin);
-    }
-
-    /// <summary>
-    /// Stacks one side's cards evenly beside the mouse, then tries every ordering and keeps the one whose leader
-    /// lines don't cross each other or run through another control's dot. (With 4 cards per side that is 24 tries.)
-    /// </summary>
-    void PlaceColumn(bool left, float cardW, float cardH, float gap, float margin)
-    {
-        var side = Spots.Where(s => s.CardOnLeft == left).ToList();
-        int n = side.Count;
-        if (n == 0) return;
-
-        float step = cardH + UI.F(12);
-        float lo = margin + cardH / 2f, hi = Height - margin - cardH / 2f;
-        float first = side.Average(s => dots[s.Name].Y) - step * (n - 1) / 2f;
-        first = Math.Max(first, lo);
-        if (first + step * (n - 1) > hi) first = Math.Max(lo, hi - step * (n - 1));
-        var slots = Enumerable.Range(0, n).Select(i => first + i * step).ToArray();
-
-        float x = left ? imageRect.Left - gap - cardW : imageRect.Right + gap;
-        x = UI.Clamp(x, UI.F(8), Math.Max(UI.F(8), Width - cardW - UI.F(8)));
-        float edge = left ? x + cardW : x;
-
-        int[] best = Enumerable.Range(0, n).ToArray();
-        float bestCost = float.MaxValue;
-        foreach (var perm in Permutations(Enumerable.Range(0, n).ToArray(), 0))
-        {
-            float cost = LeaderCost(perm.Select(i => side[i]).ToArray(), slots, edge);
-            if (cost < bestCost) { bestCost = cost; best = (int[])perm.Clone(); }
-        }
-
-        for (int i = 0; i < n; i++)
-            cards[side[best[i]].Name] = new RectangleF(x, slots[i] - cardH / 2f, cardW, cardH);
-    }
-
-    static IEnumerable<int[]> Permutations(int[] a, int k)
-    {
-        if (k == a.Length) { yield return a; yield break; }
-        for (int i = k; i < a.Length; i++)
-        {
-            (a[k], a[i]) = (a[i], a[k]);
-            foreach (var p in Permutations(a, k + 1)) yield return p;
-            (a[k], a[i]) = (a[i], a[k]);
-        }
-    }
-
-    float LeaderCost(Spot[] order, float[] slotY, float edgeX)
-    {
-        int n = order.Length;
-        var from = new PointF[n];
-        var to = new PointF[n];
-        for (int i = 0; i < n; i++) { from[i] = new PointF(edgeX, slotY[i]); to[i] = dots[order[i].Name]; }
-
-        float clearance = UI.F(18), cost = 0;
-        for (int i = 0; i < n; i++)
-        {
-            for (int j = i + 1; j < n; j++)
-                if (SegmentsCross(from[i], to[i], from[j], to[j])) cost += 1000;
-            for (int j = 0; j < n; j++)
+            if (s.Outline is PointF[] outline)
             {
-                if (j == i) continue;
-                float d = DistanceToSegment(to[j], from[i], to[i]);
-                if (d < clearance) cost += (clearance - d) * 20f;
+                var mapped = outline.Select(p => new PointF(
+                    imageRect.X + p.X / ImgW * w,
+                    imageRect.Y + p.Y / ImgH * h)).ToArray();
+                targetRegionPaths[s.Name] = CreateRegionPath(mapped);
             }
-            float dx = to[i].X - from[i].X, dy = to[i].Y - from[i].Y;
-            cost += (float)Math.Sqrt(dx * dx + dy * dy) * 0.02f;
         }
-        return cost;
+
+        float leftX = imageRect.Left - gap - cardW;
+        float rightX = imageRect.Right + gap;
+        float clickGap = UI.F(8);
+        float clickGroupW = cardW * 3 + clickGap * 2;
+        float clickX = (Width - clickGroupW) / 2f;
+        float clickY = imageRect.Top - topBand;
+        AddHeader("Click buttons", new RectangleF(clickX, clickY, clickGroupW, headerH), TextFormatFlags.HorizontalCenter);
+        PlaceRow(Spots.Where(s => s.Group == "Click buttons"), clickX, clickY + headerH + itemGap, cardW, cardH, clickGap);
+
+        float navY = imageRect.Top + UI.F(8);
+        PlaceColumn("Nav buttons", Spots.Where(s => s.Group == "Nav buttons"), leftX, navY, cardW, cardH, headerH, itemGap);
+
+        float scrollY = imageRect.Top + UI.F(8);
+        AddHeader("Vertical scroll", new RectangleF(rightX, scrollY, cardW, headerH));
+        scrollY += headerH + itemGap;
+        scrollY = PlaceCards(Spots.Where(s => s.Group == "Vertical scroll"), rightX, scrollY, cardW, cardH, itemGap);
+        scrollY += UI.F(4);
+        float nestedX = rightX + UI.F(6), nestedW = cardW - UI.F(6);
+        AddHeader("Scroll tilt", new RectangleF(nestedX, scrollY, nestedW, headerH));
+        scrollY += headerH + itemGap;
+        PlaceCards(Spots.Where(s => s.Group == "Scroll tilt"), nestedX, scrollY, nestedW, cardH, itemGap);
+
+        var precision = Spots.Single(s => s.Group == "Precision mode");
+        cards[precision.Name] = new RectangleF(leftX, imageRect.Bottom - cardH, cardW, cardH);
     }
 
-    static bool SegmentsCross(PointF a, PointF b, PointF c, PointF d)
+    void AddHeader(string title, RectangleF bounds, TextFormatFlags align = TextFormatFlags.Left)
     {
-        static float Orient(PointF p, PointF q, PointF r) => (q.X - p.X) * (r.Y - p.Y) - (q.Y - p.Y) * (r.X - p.X);
-        return Orient(a, b, c) * Orient(a, b, d) < 0 && Orient(c, d, a) * Orient(c, d, b) < 0;
+        groupHeaders.Add((title, bounds, align));
     }
 
-    static float DistanceToSegment(PointF p, PointF a, PointF b)
+    void PlaceColumn(string title, IEnumerable<Spot> spots, float x, float y, float cardW, float cardH, float headerH, float itemGap)
     {
-        float dx = b.X - a.X, dy = b.Y - a.Y, len2 = dx * dx + dy * dy;
-        float t = len2 < 0.001f ? 0 : UI.Clamp(((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len2, 0f, 1f);
-        float ex = a.X + t * dx - p.X, ey = a.Y + t * dy - p.Y;
-        return (float)Math.Sqrt(ex * ex + ey * ey);
+        AddHeader(title, new RectangleF(x, y, cardW, headerH));
+        PlaceCards(spots, x, y + headerH + itemGap, cardW, cardH, itemGap);
+    }
+
+    float PlaceCards(IEnumerable<Spot> spots, float x, float y, float cardW, float cardH, float itemGap)
+    {
+        foreach (var spot in spots)
+        {
+            cards[spot.Name] = new RectangleF(x, y, cardW, cardH);
+            y += cardH + itemGap;
+        }
+        return y;
+    }
+
+    void PlaceRow(IEnumerable<Spot> spots, float x, float y, float cardW, float cardH, float gap)
+    {
+        foreach (var spot in spots)
+        {
+            cards[spot.Name] = new RectangleF(x, y, cardW, cardH);
+            x += cardW + gap;
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -919,7 +1023,11 @@ internal sealed class MouseView : Surface
         }
         else DrawMissing(g);
 
+        foreach (var s in Spots) DrawTargetRegion(g, s);
         foreach (var s in Spots) DrawLeader(g, s);
+        foreach (var group in groupHeaders)
+            UI.DrawText(g, group.Title, UI.Fnt(8.5f, true), UI.TextFaint,
+                Rectangle.Round(group.Bounds), group.Align);
         foreach (var s in Spots) DrawDot(g, s);
         foreach (var s in Spots) DrawCard(g, s);
     }
@@ -949,22 +1057,54 @@ internal sealed class MouseView : Surface
 
     void DrawLeader(Graphics g, Spot s)
     {
+        if (!IsActive(s.Name)) return;
         var card = cards[s.Name];
-        var from = new PointF(s.CardOnLeft ? card.Right : card.Left, card.Top + card.Height / 2f);
-        bool active = IsActive(s.Name);
-        using var pen = new Pen(active ? Color.FromArgb(235, UI.Accent) : Color.FromArgb(95, 255, 255, 255), UI.F(active ? 1.6f : 1f));
-        g.DrawLine(pen, from, dots[s.Name]);
+        var dot = dots[s.Name];
+        var from = new PointF(UI.Clamp(dot.X, card.Left, card.Right), UI.Clamp(dot.Y, card.Top, card.Bottom));
+        using var pen = new Pen(Color.FromArgb(235, UI.Accent), UI.F(1.6f));
+        g.DrawLine(pen, from, dot);
     }
 
     void DrawDot(Graphics g, Spot s)
     {
+        if (s.Outline != null && s.Name != "Forward" && s.Name != "Back") return;
         var c = dots[s.Name];
-        bool active = IsActive(s.Name);
-        Color core = active ? UI.Accent : Color.White;
-        float halo = UI.F(active ? 12 : 9), ring = UI.F(6.5f), dot = UI.F(active ? 4.5f : 3.5f);
-        using (var b = new SolidBrush(Color.FromArgb(active ? 70 : 34, core))) g.FillEllipse(b, c.X - halo, c.Y - halo, halo * 2, halo * 2);
+        float halo = UI.F(12), ring = UI.F(6.5f), dot = UI.F(4.5f);
+        using (var b = new SolidBrush(Color.FromArgb(70, UI.Accent))) g.FillEllipse(b, c.X - halo, c.Y - halo, halo * 2, halo * 2);
         using (var b = new SolidBrush(Color.FromArgb(210, 14, 15, 17))) g.FillEllipse(b, c.X - ring, c.Y - ring, ring * 2, ring * 2);
-        using (var b = new SolidBrush(core)) g.FillEllipse(b, c.X - dot, c.Y - dot, dot * 2, dot * 2);
+        using (var b = new SolidBrush(UI.Accent)) g.FillEllipse(b, c.X - dot, c.Y - dot, dot * 2, dot * 2);
+    }
+
+    void DrawTargetRegion(Graphics g, Spot s)
+    {
+        if (s.Outline == null) return;
+        var path = targetRegionPaths[s.Name];
+        if (!hasCursorPosition || !path.IsVisible(cursorPosition)) return;
+
+        bool tilt = s.Group == "Scroll tilt";
+        Color color = tilt ? TiltAccent : UI.Accent;
+        using (var brush = new SolidBrush(Color.FromArgb(tilt ? 72 : 58, color)))
+            g.FillPath(brush, path);
+        using (var pen = new Pen(Color.FromArgb(245, UI.Mix(color, Color.White, .52f)), UI.F(3f))
+        {
+            LineJoin = LineJoin.Round
+        })
+            g.DrawPath(pen, path);
+    }
+
+    static GraphicsPath CreateRegionPath(PointF[] outline)
+    {
+        var path = new GraphicsPath();
+        path.AddClosedCurve(outline, .22f);
+        return path;
+    }
+
+    static float OutlineArea(PointF[] outline)
+    {
+        float area = 0;
+        for (int i = 0, j = outline.Length - 1; i < outline.Length; j = i++)
+            area += outline[j].X * outline[i].Y - outline[i].X * outline[j].Y;
+        return Math.Abs(area) * .5f;
     }
 
     void DrawCard(Graphics g, Spot s)
@@ -973,27 +1113,33 @@ internal sealed class MouseView : Surface
         bool over = s.Name == hot, sel = s.Name == selected;
         string mapped = MappingText?.Invoke(s.Name) ?? "Unassigned";
 
-        var rr = new RectangleF(r.X + .5f, r.Y + .5f, r.Width - 1, r.Height - 1);
-        UI.FillRound(g, sel ? UI.Mix(UI.Surface, UI.Accent, .12f) : over ? UI.SurfaceHover : UI.Surface, rr, UI.F(10));
-        UI.StrokeRound(g, sel ? UI.Accent : over ? UI.BorderStrong : UI.Border, rr, UI.F(10));
-
         var ir = Rectangle.Round(r);
-        int padX = UI.Px(14), w = ir.Width - padX * 2;
-        UI.DrawText(g, s.Name, UI.Fnt(8.5f), sel ? UI.Accent : UI.TextDim, new Rectangle(ir.X + padX, ir.Y + UI.Px(8), w, UI.Px(16)));
+        if (sel || over)
+        {
+            var rr = new RectangleF(r.X + .5f, r.Y + .5f, r.Width - 1, r.Height - 1);
+            UI.FillRound(g, sel ? UI.Mix(UI.Surface, UI.Accent, .12f) : UI.SurfaceHover, rr, UI.F(8));
+            if (sel) UI.StrokeRound(g, UI.Accent, rr, UI.F(8));
+        }
+        int padX = UI.Px(12), w = ir.Width - padX * 2;
+        UI.DrawText(g, s.Name, UI.Fnt(8.5f), sel ? UI.Accent : UI.TextDim, new Rectangle(ir.X + padX, ir.Y + UI.Px(5), w, UI.Px(16)));
         bool dim = mapped == "Unassigned" || (MappingInherited?.Invoke(s.Name) ?? false);
         UI.DrawText(g, mapped, UI.Fnt(10f, true), dim ? UI.TextFaint : UI.Text,
-            new Rectangle(ir.X + padX, ir.Y + UI.Px(27), w, UI.Px(20)));
+            new Rectangle(ir.X + padX, ir.Y + UI.Px(22), w, UI.Px(20)));
     }
 
     string? HitTest(Point p)
     {
+        var regionHit = RegionSpots.FirstOrDefault(s => targetRegionPaths[s.Name].IsVisible(p));
+
         float reach = UI.F(14);
         foreach (var s in Spots)
         {
+            if (s.Outline != null) continue;
             var c = dots[s.Name];
             float dx = p.X - c.X, dy = p.Y - c.Y;
             if (dx * dx + dy * dy <= reach * reach) return s.Name;
         }
+        if (regionHit != null) return regionHit.Name;
         foreach (var s in Spots)
             if (cards[s.Name].Contains(p)) return s.Name;
         return null;
@@ -1003,14 +1149,18 @@ internal sealed class MouseView : Surface
     {
         base.OnMouseMove(e);
         if (cards.Count == 0) return;
+        cursorPosition = e.Location;
+        hasCursorPosition = true;
         var n = HitTest(e.Location);
-        if (n == hot) return;
-        hot = n;
-        Cursor = n != null ? Cursors.Hand : Cursors.Default;
+        if (n != hot)
+        {
+            hot = n;
+            Cursor = n != null ? Cursors.Hand : Cursors.Default;
+        }
         Invalidate();
     }
 
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = null; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = null; hasCursorPosition = false; Invalidate(); }
 
     protected override void OnMouseClick(MouseEventArgs e)
     {
@@ -1022,7 +1172,12 @@ internal sealed class MouseView : Surface
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) image?.Dispose();
+        if (disposing)
+        {
+            image?.Dispose();
+            foreach (var path in targetRegionPaths.Values) path.Dispose();
+            targetRegionPaths.Clear();
+        }
         base.Dispose(disposing);
     }
 }

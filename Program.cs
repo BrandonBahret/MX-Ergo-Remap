@@ -32,7 +32,7 @@ public sealed class MainForm : Form
     // Synthetic mouse targets held on behalf of each physical source, plus how many sources hold each target.
     readonly Dictionary<string, string> activeMouseTargets = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, int> heldTargetCounts = new(StringComparer.OrdinalIgnoreCase);
-    bool running = true, toggling, allowExit, shownTrayHint;
+    bool running = true, toggling, allowExit;
     bool editingShift;                       // which layer the Buttons screen is editing
     int wheelAccum, wheelInject;             // partial-notch accumulators (see HandleWheel)
     bool wheelSyncRunning, wheelSyncAgain;
@@ -67,12 +67,10 @@ public sealed class MainForm : Form
     string? selectedSource;
 
     ConnectionBadge badge = null!;
-    Btn hostButton = null!;
     ToggleSwitch remapSwitch = null!;
     FooterBar footer = null!;
-    NavItem navButtons = null!, navActions = null!;
-    Control buttonsScreen = null!, actionsScreen = null!;
-
+    NavItem navButtons = null!, navActions = null!, navSettings = null!;
+    Control buttonsScreen = null!, actionsScreen = null!, settingsScreen = null!;
     MouseView mouseView = null!;
     BufferedTable buttonsGrid = null!;
     Sheet sheet = null!;
@@ -92,6 +90,7 @@ public sealed class MainForm : Form
         AutoScaleMode = AutoScaleMode.None;
         Text = "MX Ergo Control";
         MinimumSize = new Size(UI.Px(1100), UI.Px(720));
+        MaximumSize = new Size(UI.Px(1600), UI.Px(1000));
         Size = new Size(UI.Px(1360), UI.Px(840));
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = UI.Bg; ForeColor = UI.Text; Font = UI.Fnt(9.5f);
@@ -134,7 +133,6 @@ public sealed class MainForm : Form
             if (!IsHandleCreated || IsDisposed) return;
             BeginInvoke(new Action(() =>
             {
-                hostButton.Text = current == 0 ? "Switch to phone" : "PC receiver active";
                 badge.State = BadgeState.Connected;
                 badge.Text = $"Connected · Host {current + 1} of {count}";
             }));
@@ -152,7 +150,7 @@ public sealed class MainForm : Form
 
         var trayMenu = new ContextMenuStrip { Renderer = new ToolStripProfessionalRenderer(new DarkColors()), ForeColor = UI.Text, ShowImageMargin = false, Font = UI.Fnt(9.5f) };
         trayMenu.Items.Add("Open ErgoControl", null, (_, _) => RestoreFromTray());
-        trayMenu.Items.Add("Exit", null, (_, _) => { allowExit = true; trayIcon.Visible = false; Close(); });
+        trayMenu.Items.Add("Exit", null, (_, _) => ExitApplication());
         trayIcon.Icon = Icon;
         trayIcon.Text = "ErgoControl — MX Ergo";
         trayIcon.ContextMenuStrip = trayMenu;
@@ -166,11 +164,6 @@ public sealed class MainForm : Form
                 Hide();
                 ShowInTaskbar = false;
                 trayIcon.Visible = true;
-                if (!shownTrayHint)
-                {
-                    shownTrayHint = true;
-                    trayIcon.ShowBalloonTip(2500, "ErgoControl is still running", "Your MX Ergo buttons keep working. Right-click the tray icon to quit.", ToolTipIcon.Info);
-                }
             }
             else
             {
@@ -231,6 +224,13 @@ public sealed class MainForm : Form
         Activate();
     }
 
+    void ExitApplication()
+    {
+        allowExit = true;
+        trayIcon.Visible = false;
+        Close();
+    }
+
     void SetStatus(string text) { if (footer != null) footer.Message = text; }
 
     // ── layout ───────────────────────────────────────────────────────────────────────────────
@@ -278,18 +278,10 @@ public sealed class MainForm : Form
         var title = new TextLabel("MX Ergo", 15f, true) { Margin = new Padding(0, 0, UI.Px(16), 0), Anchor = AnchorStyles.Left };
         badge = new ConnectionBadge("Looking for your mouse…") { Anchor = AnchorStyles.Left };
 
-        hostButton = new Btn("Switch to phone") { Margin = new Padding(0, 0, UI.Px(20), 0) };
-        hostButton.Click += (_, _) =>
-        {
-            if (hidpp?.SwitchHost(1) == true) SetStatus("Switch command sent. Your MX Ergo should now connect to your phone.");
-            else SetStatus("The MX Ergo isn't reachable through the Unifying receiver right now.");
-        };
-
         remapSwitch = new ToggleSwitch("Custom buttons") { Checked = true };
         remapSwitch.UserToggled += OnRemapToggled;
 
         var tips = new ToolTip();
-        tips.SetToolTip(hostButton, "Hand the mouse over to your second Easy-Switch device");
         tips.SetToolTip(remapSwitch, "When off, every MX Ergo button does what it normally does");
 
         var right = new FlowLayoutPanel
@@ -297,8 +289,10 @@ public sealed class MainForm : Form
             AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
             Anchor = AnchorStyles.Right, Margin = new Padding(0, 0, UI.Px(32), 0), BackColor = UI.Bg
         };
-        right.Controls.Add(hostButton);
         right.Controls.Add(remapSwitch);
+        var quit = new Btn("Quit", BtnKind.Ghost, Glyph.Close) { Margin = new Padding(UI.Px(8), 0, 0, 0) };
+        quit.Click += (_, _) => ExitApplication();
+        right.Controls.Add(quit);
 
         bar.Controls.Add(title, 1, 0);
         bar.Controls.Add(badge, 2, 0);
@@ -319,18 +313,23 @@ public sealed class MainForm : Form
             Padding = new Padding(UI.Px(16), UI.Px(20), UI.Px(12), 0), Margin = Padding.Empty, BackColor = UI.Bg
         };
         navButtons = new NavItem("Buttons", Glyph.Mouse) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
-        navActions = new NavItem("Actions", Glyph.Bolt) { Width = UI.Px(184), Margin = Padding.Empty };
+        navActions = new NavItem("Actions", Glyph.Bolt) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
+        navSettings = new NavItem("Settings", Glyph.Settings) { Width = UI.Px(184), Margin = Padding.Empty };
         navButtons.Click += (_, _) => ShowScreen("Buttons");
         navActions.Click += (_, _) => ShowScreen("Actions");
+        navSettings.Click += (_, _) => ShowScreen("Settings");
         side.Controls.Add(navButtons);
         side.Controls.Add(navActions);
+        side.Controls.Add(navSettings);
 
         buttonsScreen = BuildButtonsScreen();
         actionsScreen = BuildActionsScreen();
+        settingsScreen = BuildSettingsScreen();
 
         var host = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = UI.Bg };
         host.Controls.Add(buttonsScreen);
         host.Controls.Add(actionsScreen);
+        host.Controls.Add(settingsScreen);
         body.Controls.Add(side, 0, 0);
         body.Controls.Add(host, 1, 0);
         return body;
@@ -341,10 +340,12 @@ public sealed class MainForm : Form
         currentScreen = screen;
         navButtons.Selected = screen == "Buttons";
         navActions.Selected = screen == "Actions";
+        navSettings.Selected = screen == "Settings";
         buttonsScreen.Visible = screen == "Buttons";
         actionsScreen.Visible = screen == "Actions";
+        settingsScreen.Visible = screen == "Settings";
         if (screen == "Actions") RefreshLibrary();
-        else mouseView.Invalidate();
+        else if (screen == "Buttons") mouseView.Invalidate();
     }
 
     // ── Buttons screen ───────────────────────────────────────────────────────────────────────
@@ -353,14 +354,11 @@ public sealed class MainForm : Form
         buttonsGrid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 2 };
         buttonsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         buttonsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
-        buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(92)));
-        buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(52)));
+        buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(80)));
+        buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(44)));
         buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         var heading = new Heading { Title = "Buttons", Subtitle = "Select a button on the mouse to change what it does.", Dock = DockStyle.Fill, Margin = Padding.Empty };
-        var manage = new Btn("Manage actions", BtnKind.Secondary);
-        manage.Click += (_, _) => ShowScreen("Actions");
-        heading.Trailing = manage;
 
         mouseView = new MouseView { Dock = DockStyle.Fill, Margin = Padding.Empty, MappingText = GetDisplayedMapping, MappingInherited = IsInheritedInShift };
         mouseView.Clicked += OpenSheet;
@@ -404,15 +402,8 @@ public sealed class MainForm : Form
         };
         UpdateLayerHint();
 
-        var reset = new Btn("Reset to defaults", BtnKind.Secondary);
-        reset.Click += (_, _) => ResetBindings();
-        void PlaceReset() { reset.Left = bar.Width - UI.Px(32) - reset.Width; reset.Top = (bar.Height - reset.Height) / 2; }
-        bar.Resize += (_, _) => PlaceReset();
-        PlaceReset();
-
         bar.Controls.Add(layerSeg);
         bar.Controls.Add(layerHint);
-        bar.Controls.Add(reset);
         return bar;
     }
 
@@ -442,6 +433,41 @@ public sealed class MainForm : Form
         if (selectedSource != null) RebuildSheet(false);
         mouseView.Invalidate();
         SetStatus("All bindings reset to their defaults.");
+    }
+
+    Control BuildSettingsScreen()
+    {
+        var grid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(92)));
+        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var heading = new Heading
+        {
+            Title = "Settings",
+            Subtitle = "Choose how the mouse diagram behaves.",
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty
+        };
+        var card = new Card
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(UI.Px(32), 0, UI.Px(32), UI.Px(32)),
+            Padding = new Padding(UI.Px(24))
+        };
+        var content = Column(UI.Surface);
+        AddRow(content, new TextLabel("Mouse diagram", 12f, true), 36);
+        AddRow(content, new TextLabel("Dots stay visible. Click and tilt regions highlight when hovered.", 9.5f, false, UI.TextDim), 40);
+
+        var reset = new Btn("Reset bindings to defaults", BtnKind.Secondary);
+        reset.Click += (_, _) => ResetBindings();
+        AddRow(content, new Panel { BackColor = UI.Surface }, 0);
+        AddRow(content, reset, 40, null, false);
+
+        card.Controls.Add(content);
+        grid.Controls.Add(heading, 0, 0);
+        grid.Controls.Add(card, 0, 1);
+        return grid;
     }
 
     string SheetTitle(string source) => editingShift ? source + " · Shift layer" : source;

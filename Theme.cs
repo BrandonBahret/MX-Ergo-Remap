@@ -93,7 +93,7 @@ internal static class UI
             TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
 }
 
-internal enum Glyph { Mouse, Bolt, Search, Close, Plus, Check }
+internal enum Glyph { Mouse, Bolt, Search, Close, Plus, Check, Settings }
 
 /// <summary>Line icons drawn with paths, so they scale with DPI and never depend on installed fonts.</summary>
 internal static class Icons
@@ -134,6 +134,12 @@ internal static class Icons
                 break;
             case Glyph.Check:
                 g.DrawLines(pen, new[] { P(.18f, .54f), P(.42f, .78f), P(.84f, .26f) });
+                break;
+            case Glyph.Settings:
+                g.DrawLine(pen, P(.12f, .30f), P(.88f, .30f));
+                g.DrawLine(pen, P(.12f, .70f), P(.88f, .70f));
+                g.DrawEllipse(pen, x + w * .34f, y + h * .18f, w * .24f, h * .24f);
+                g.DrawEllipse(pen, x + w * .58f, y + h * .58f, w * .24f, h * .24f);
                 break;
         }
         g.SmoothingMode = old;
