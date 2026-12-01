@@ -72,7 +72,7 @@ public sealed class MainForm : Form
     const int DoubleTapWindowMs = 300;
     static readonly string[] DivertedButtons = { "Middle button", "Back", "Forward", "Precision Mode", "Wheel tilt left", "Wheel tilt right" };
 
-    static readonly string[] CategoryOrder = { "Layers", "Recommended", "Mouse", "Keyboard", "Utility", "Custom actions" };
+    static readonly string[] CategoryOrder = { "Layers", "Recommended", "Media", "Mouse", "Keyboard", "Windows", "Utility", "Custom actions" };
     static readonly string[] TargetNames = { "Left mouse button", "Right mouse button", "Middle mouse button" };
 
     // ── UI ───────────────────────────────────────────────────────────────────────────────────
@@ -831,7 +831,7 @@ public sealed class MainForm : Form
         grid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(92)));
         grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var heading = new Heading { Title = "Actions", Subtitle = "Create reusable actions; select one in the library to edit it.", Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var heading = new Heading { Title = "Actions", Subtitle = "Browse built-in shortcuts or create reusable actions for your buttons.", Dock = DockStyle.Fill, Margin = Padding.Empty };
         grid.Controls.Add(heading, 0, 0);
         grid.SetColumnSpan(heading, 2);
         grid.Controls.Add(BuildNewActionCard(), 0, 1);
@@ -1179,7 +1179,7 @@ public sealed class MainForm : Form
                      .OrderBy(c => { int i = Array.IndexOf(CategoryOrder, c); return i < 0 ? 99 : i; }))
         {
             rows.Add(new ListRow { Kind = RowKind.Header, Title = category });
-            foreach (var a in all.Where(a => a.Category == category))
+            foreach (var a in all.Where(a => a.Category == category).OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase))
                 rows.Add(new ListRow
                 {
                     Kind = RowKind.Item, Title = a.Name, Subtitle = a.Detail, Tag = a.Name,
@@ -1324,11 +1324,9 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (def.Kind == "System" && (actionName == "Volume up" || actionName == "Volume down"))
+        if (def.Kind == "System key" && SystemKeys.TryGetValue(actionName, out byte systemKey))
         {
-            byte volumeKey = actionName == "Volume up" ? (byte)0xAF : (byte)0xAE;
-            keybd_event(volumeKey, 0, 0, UIntPtr.Zero);
-            keybd_event(volumeKey, 0, 2, UIntPtr.Zero);
+            SendSystemKey(systemKey);
             return;
         }
 
@@ -1566,6 +1564,24 @@ public sealed class MainForm : Form
         for (int i = keys.Count - 1; i >= 0; i--) keybd_event(keys[i], 0, ExtendedFlag(keys[i]) | 2u, UIntPtr.Zero);
     }
 
+    static readonly Dictionary<string, byte> SystemKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Volume down"] = 0xAE,
+        ["Volume up"] = 0xAF,
+        ["Mute volume"] = 0xAD,
+        ["Next track"] = 0xB0,
+        ["Previous track"] = 0xB1,
+        ["Stop playback"] = 0xB2,
+        ["Play / pause"] = 0xB3,
+    };
+
+    static void SendSystemKey(byte key)
+    {
+        const uint extended = 1u;
+        keybd_event(key, 0, extended, UIntPtr.Zero);
+        keybd_event(key, 0, extended | 2u, UIntPtr.Zero);
+    }
+
     void SendMouseTarget(string? target, bool down)
     {
         string name = target ?? "";
@@ -1646,10 +1662,16 @@ public sealed class MainForm : Form
         // Recommended
         Add("Forward", "Recommended", "Mouse button", "Browser forward");
         Add("Back", "Recommended", "Mouse button", "Browser back");
-        Add("Volume up", "Recommended", "System", "Increase system volume");
-        Add("Volume down", "Recommended", "System", "Decrease system volume");
         Add("Paste", "Recommended", "Keyboard shortcut", "Ctrl + V");
         Add("Redo", "Recommended", "Keyboard shortcut", "Ctrl + Y");
+        // Media
+        Add("Volume down", "Media", "System key", "Decrease system volume");
+        Add("Mute volume", "Media", "System key", "Mute or unmute system audio");
+        Add("Next track", "Media", "System key", "Skip to the next track");
+        Add("Play / pause", "Media", "System key", "Toggle playback");
+        Add("Previous track", "Media", "System key", "Return to the previous track");
+        Add("Stop playback", "Media", "System key", "Stop media playback");
+        Add("Volume up", "Media", "System key", "Increase system volume");
         // Mouse
         Add("Left click", "Mouse", "Mouse button", "Left click; hold the source to drag");
         Add("Right click", "Mouse", "Mouse button", "Right mouse button click");
@@ -1664,10 +1686,24 @@ public sealed class MainForm : Form
         // Keyboard
         Add("Copy", "Keyboard", "Keyboard shortcut", "Ctrl + C");
         Add("Cut", "Keyboard", "Keyboard shortcut", "Ctrl + X");
+        Add("Find", "Keyboard", "Keyboard shortcut", "Ctrl + F");
+        Add("New tab", "Keyboard", "Keyboard shortcut", "Ctrl + T");
+        Add("Close tab", "Keyboard", "Keyboard shortcut", "Ctrl + W");
+        Add("Reopen closed tab", "Keyboard", "Keyboard shortcut", "Ctrl + Shift + T");
+        Add("Save", "Keyboard", "Keyboard shortcut", "Ctrl + S");
         Add("Undo", "Keyboard", "Keyboard shortcut", "Ctrl + Z");
         Add("Select all", "Keyboard", "Keyboard shortcut", "Ctrl + A");
-        Add("Screenshot", "Keyboard", "Keyboard shortcut", "Win + Shift + S");
-        Add("Task view", "Keyboard", "Keyboard shortcut", "Win + Tab");
+        // Windows
+        Add("Clipboard history", "Windows", "Keyboard shortcut", "Win + V");
+        Add("Close window", "Windows", "Keyboard shortcut", "Alt + F4");
+        Add("Lock PC", "Windows", "Keyboard shortcut", "Win + L");
+        Add("Open Run", "Windows", "Keyboard shortcut", "Win + R");
+        Add("Show desktop", "Windows", "Keyboard shortcut", "Win + D");
+        Add("Switch app", "Windows", "Keyboard shortcut", "Alt + Tab");
+        Add("Task view", "Windows", "Keyboard shortcut", "Win + Tab");
+        Add("Windows Settings", "Windows", "Keyboard shortcut", "Win + I");
+        Add("Windows Explorer", "Windows", "Keyboard shortcut", "Win + E");
+        Add("Screenshot", "Windows", "Keyboard shortcut", "Win + Shift + S");
         // Utility
         Add("Unassigned", "Utility", "Utility", "Do nothing");
     }

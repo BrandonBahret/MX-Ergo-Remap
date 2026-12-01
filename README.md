@@ -6,3 +6,5 @@ The Buttons diagram keeps button dots visible and highlights click and tilt regi
 Point and scroll settings include device-side pointer speed, standard or inverted wheel direction, and smooth scrolling. Pointer speed uses the MX Ergo's HID++ pointer-motion scaling feature (50% is the 1× default) and does not change Windows pointer settings. Scroll direction and smooth scrolling require the receiver's wheel-interception feature. The sidebar also shows the mouse's reported battery level and charging state.
 
 Use Settings to reset button bindings.
+
+The Actions library groups built-in actions into recommended, media, mouse, keyboard, and Windows shortcuts. Media actions control system volume and the active media session; Windows shortcuts include desktop, task view, clipboard history, screenshots, and common system locations.
