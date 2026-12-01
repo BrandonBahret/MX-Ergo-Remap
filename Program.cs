@@ -1,0 +1,1112 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Windows.Forms;
+
+namespace ErgoControl;
+
+internal static class Program
+{
+    [STAThread]
+    static void Main()
+    {
+        ApplicationConfiguration.Initialize();
+        Application.Run(new MainForm());
+    }
+}
+
+public sealed class MainForm : Form
+{
+    // ── behaviour state ──────────────────────────────────────────────────────────────────────
+    readonly string configPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ErgoControl", "config.json");
+    // Two layers. `bindings` is the base layer; `shiftBindings` only holds overrides, anything missing inherits the base.
+    readonly Dictionary<string, string> bindings = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, string> shiftBindings = new(StringComparer.OrdinalIgnoreCase);
+    // Sources currently holding "Shift layer (hold)". The shift layer is active while this is non-empty.
+    readonly HashSet<string> shiftHolders = new(StringComparer.OrdinalIgnoreCase);
+    readonly List<CustomAction> customActions = new();
+    readonly Dictionary<string, ActionDef> actions = new();
+    // Synthetic mouse targets held on behalf of each physical source, plus how many sources hold each target.
+    readonly Dictionary<string, string> activeMouseTargets = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, int> heldTargetCounts = new(StringComparer.OrdinalIgnoreCase);
+    bool running = true, toggling, allowExit, shownTrayHint;
+    bool editingShift;                       // which layer the Buttons screen is editing
+    int wheelAccum, wheelInject;             // partial-notch accumulators (see HandleWheel)
+    bool wheelSyncRunning, wheelSyncAgain;
+    HidppDevice? hidpp;
+    readonly NotifyIcon trayIcon = new();
+    readonly WheelRedirector wheelRedirector = new();
+
+    static readonly Dictionary<string, string> DefaultMappings = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Forward"] = "Forward",
+        ["Back"] = "Back",
+        ["Middle button"] = "Middle button",
+        ["Left click"] = "Left click",
+        ["Right click"] = "Right click",
+        ["Precision Mode"] = "Unassigned",
+        ["Wheel tilt left"] = ScrollLeft,
+        ["Wheel tilt right"] = ScrollRight,
+        [ScrollUp] = ScrollUp,
+        [ScrollDown] = ScrollDown,
+    };
+
+    const string ScrollUp = "Scroll up", ScrollDown = "Scroll down", ScrollLeft = "Scroll left", ScrollRight = "Scroll right";
+    const string ShiftHold = "Shift layer (hold)";
+    const string Inherit = "Same as base layer";       // pseudo-action: removes a shift-layer override
+    static readonly string[] DivertedButtons = { "Middle button", "Back", "Forward", "Precision Mode", "Wheel tilt left", "Wheel tilt right" };
+
+    static readonly string[] CategoryOrder = { "Layers", "Recommended", "Mouse", "Keyboard", "Utility", "Custom actions" };
+    static readonly string[] TargetNames = { "Left mouse button", "Right mouse button", "Middle mouse button" };
+
+    // ── UI ───────────────────────────────────────────────────────────────────────────────────
+    string currentScreen = "Buttons";
+    string? selectedSource;
+
+    ConnectionBadge badge = null!;
+    Btn hostButton = null!;
+    ToggleSwitch remapSwitch = null!;
+    FooterBar footer = null!;
+    NavItem navButtons = null!, navActions = null!;
+    Control buttonsScreen = null!, actionsScreen = null!;
+
+    MouseView mouseView = null!;
+    BufferedTable buttonsGrid = null!;
+    Sheet sheet = null!;
+    Heading sheetHeading = null!;
+    TextField sheetSearch = null!;
+    ItemList sheetList = null!;
+
+    ItemList libraryList = null!;
+    TextField nameField = null!, shortcutField = null!;
+    Segmented typeSeg = null!, targetSeg = null!, layerSeg = null!;
+    TextLabel layerHint = null!;
+    TextLabel targetLabel = null!, note = null!;
+
+    public MainForm()
+    {
+        UI.Scale = DeviceDpi / 96f;
+        AutoScaleMode = AutoScaleMode.None;
+        Text = "MX Ergo Control";
+        MinimumSize = new Size(UI.Px(1100), UI.Px(720));
+        Size = new Size(UI.Px(1360), UI.Px(840));
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = UI.Bg; ForeColor = UI.Text; Font = UI.Fnt(9.5f);
+        Icon = AppIcon.Create();
+
+        BuildActionCatalog(); LoadConfig(); PruneBindings();
+        BuildShell();
+        ShowScreen("Buttons");
+        SetStatus("Looking for your MX Ergo…");
+        Application.AddMessageFilter(wheelRedirector);
+
+        hidpp = new HidppDevice();
+        hidpp.ButtonChanged += (source, pressed) =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            BeginInvoke(new Action(() => HandleButton(source, pressed)));
+        };
+        hidpp.ConnectionChanged += connected =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            BeginInvoke(new Action(() =>
+            {
+                badge.State = connected ? BadgeState.Connected : BadgeState.Disconnected;
+                badge.Text = connected ? "Connected" : "Not connected";
+                if (!connected) ReleaseAllHeldTargets();
+                else
+                {
+                    SetStatus(running ? "Connected. Custom button actions are on." : "Connected. Custom buttons are off, so the mouse behaves natively.");
+                    SyncWheelDiversion(false);
+                }
+            }));
+        };
+        hidpp.DiagnosticChanged += message =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            BeginInvoke(new Action(() => SetStatus(message)));
+        };
+        hidpp.HostChanged += (count, current) =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            BeginInvoke(new Action(() =>
+            {
+                hostButton.Text = current == 0 ? "Switch to phone" : "PC receiver active";
+                badge.State = BadgeState.Connected;
+                badge.Text = $"Connected · Host {current + 1} of {count}";
+            }));
+        };
+        hidpp.WheelMoved += delta =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            BeginInvoke(new Action(() => HandleWheel(delta)));
+        };
+        Shown += (_, _) =>
+        {
+            SyncWheelDiversion(false);   // records the desired state so the first connect applies it
+            hidpp?.Start();
+        };
+
+        var trayMenu = new ContextMenuStrip { Renderer = new ToolStripProfessionalRenderer(new DarkColors()), ForeColor = UI.Text, ShowImageMargin = false, Font = UI.Fnt(9.5f) };
+        trayMenu.Items.Add("Open ErgoControl", null, (_, _) => RestoreFromTray());
+        trayMenu.Items.Add("Exit", null, (_, _) => { allowExit = true; trayIcon.Visible = false; Close(); });
+        trayIcon.Icon = Icon;
+        trayIcon.Text = "ErgoControl — MX Ergo";
+        trayIcon.ContextMenuStrip = trayMenu;
+        trayIcon.DoubleClick += (_, _) => RestoreFromTray();
+
+        FormClosing += (_, e) =>
+        {
+            if (!allowExit)
+            {
+                e.Cancel = true;
+                Hide();
+                ShowInTaskbar = false;
+                trayIcon.Visible = true;
+                if (!shownTrayHint)
+                {
+                    shownTrayHint = true;
+                    trayIcon.ShowBalloonTip(2500, "ErgoControl is still running", "Your MX Ergo buttons keep working. Right-click the tray icon to quit.", ToolTipIcon.Info);
+                }
+            }
+            else
+            {
+                Application.RemoveMessageFilter(wheelRedirector);
+                trayIcon.Visible = false;
+                ReleaseAllHeldTargets();
+                hidpp?.Dispose();
+                SaveConfig();
+            }
+        };
+    }
+
+    // ── window chrome ────────────────────────────────────────────────────────────────────────
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        // Dark title bar (19 = pre-20H1 builds, 20 = current) and, on Windows 11, a caption that matches the page.
+        int on = 1, caption = (UI.Bg.B << 16) | (UI.Bg.G << 8) | UI.Bg.R;
+        try
+        {
+            DwmSetWindowAttribute(Handle, 19, ref on, sizeof(int));
+            DwmSetWindowAttribute(Handle, 20, ref on, sizeof(int));
+            DwmSetWindowAttribute(Handle, 35, ref caption, sizeof(int));
+        }
+        catch { }
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape && currentScreen == "Buttons" && selectedSource != null)
+        {
+            CloseSheet();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    sealed class DarkColors : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground => UI.Surface;
+        public override Color ImageMarginGradientBegin => UI.Surface;
+        public override Color ImageMarginGradientMiddle => UI.Surface;
+        public override Color ImageMarginGradientEnd => UI.Surface;
+        public override Color MenuBorder => UI.Border;
+        public override Color MenuItemBorder => UI.SurfaceHover;
+        public override Color MenuItemSelected => UI.SurfaceHover;
+        public override Color MenuItemSelectedGradientBegin => UI.SurfaceHover;
+        public override Color MenuItemSelectedGradientEnd => UI.SurfaceHover;
+    }
+
+    void RestoreFromTray()
+    {
+        Show();
+        ShowInTaskbar = true;
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    void SetStatus(string text) { if (footer != null) footer.Message = text; }
+
+    // ── layout ───────────────────────────────────────────────────────────────────────────────
+    // Everything is laid out with TableLayoutPanels. (The old version relied on dock order, which is why the
+    // sidebar sat on top of the content and the header overlapped the page.)
+    static void AddRow(TableLayoutPanel t, Control c, float height, Padding? margin = null, bool stretch = true)
+    {
+        int row = t.RowCount;
+        t.RowCount = row + 1;
+        t.RowStyles.Add(height > 0 ? new RowStyle(SizeType.Absolute, UI.F(height)) : new RowStyle(SizeType.Percent, 100));
+        c.Margin = margin ?? Padding.Empty;
+        if (stretch) c.Dock = DockStyle.Fill; else c.Anchor = AnchorStyles.Left;
+        t.Controls.Add(c, 0, row);
+    }
+
+    static BufferedTable Column(Color back)
+    {
+        var t = new BufferedTable { Dock = DockStyle.Fill, ColumnCount = 1, BackColor = back };
+        t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        return t;
+    }
+
+    void BuildShell()
+    {
+        SuspendLayout();
+        var root = Column(UI.Bg);
+        AddRow(root, BuildTopBar(), 64);
+        AddRow(root, BuildBody(), 0);
+        footer = new FooterBar();
+        AddRow(root, footer, 34);
+        Controls.Add(root);
+        ResumeLayout(true);
+    }
+
+    Control BuildTopBar()
+    {
+        var bar = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 5, BottomBorder = true };
+        bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(32)));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        var title = new TextLabel("MX Ergo", 15f, true) { Margin = new Padding(0, 0, UI.Px(16), 0), Anchor = AnchorStyles.Left };
+        badge = new ConnectionBadge("Looking for your mouse…") { Anchor = AnchorStyles.Left };
+
+        hostButton = new Btn("Switch to phone") { Margin = new Padding(0, 0, UI.Px(20), 0) };
+        hostButton.Click += (_, _) =>
+        {
+            if (hidpp?.SwitchHost(1) == true) SetStatus("Switch command sent. Your MX Ergo should now connect to your phone.");
+            else SetStatus("The MX Ergo isn't reachable through the Unifying receiver right now.");
+        };
+
+        remapSwitch = new ToggleSwitch("Custom buttons") { Checked = true };
+        remapSwitch.UserToggled += OnRemapToggled;
+
+        var tips = new ToolTip();
+        tips.SetToolTip(hostButton, "Hand the mouse over to your second Easy-Switch device");
+        tips.SetToolTip(remapSwitch, "When off, every MX Ergo button does what it normally does");
+
+        var right = new FlowLayoutPanel
+        {
+            AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
+            Anchor = AnchorStyles.Right, Margin = new Padding(0, 0, UI.Px(32), 0), BackColor = UI.Bg
+        };
+        right.Controls.Add(hostButton);
+        right.Controls.Add(remapSwitch);
+
+        bar.Controls.Add(title, 1, 0);
+        bar.Controls.Add(badge, 2, 0);
+        bar.Controls.Add(right, 4, 0);
+        return bar;
+    }
+
+    Control BuildBody()
+    {
+        var body = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2 };
+        body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(212)));
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        var side = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false,
+            Padding = new Padding(UI.Px(16), UI.Px(20), UI.Px(12), 0), Margin = Padding.Empty, BackColor = UI.Bg
+        };
+        navButtons = new NavItem("Buttons", Glyph.Mouse) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
+        navActions = new NavItem("Actions", Glyph.Bolt) { Width = UI.Px(184), Margin = Padding.Empty };
+        navButtons.Click += (_, _) => ShowScreen("Buttons");
+        navActions.Click += (_, _) => ShowScreen("Actions");
+        side.Controls.Add(navButtons);
+        side.Controls.Add(navActions);
+
+        buttonsScreen = BuildButtonsScreen();
+        actionsScreen = BuildActionsScreen();
+
+        var host = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = UI.Bg };
+        host.Controls.Add(buttonsScreen);
+        host.Controls.Add(actionsScreen);
+        body.Controls.Add(side, 0, 0);
+        body.Controls.Add(host, 1, 0);
+        return body;
+    }
+
+    void ShowScreen(string screen)
+    {
+        currentScreen = screen;
+        navButtons.Selected = screen == "Buttons";
+        navActions.Selected = screen == "Actions";
+        buttonsScreen.Visible = screen == "Buttons";
+        actionsScreen.Visible = screen == "Actions";
+        if (screen == "Actions") RefreshLibrary();
+        else mouseView.Invalidate();
+    }
+
+    // ── Buttons screen ───────────────────────────────────────────────────────────────────────
+    Control BuildButtonsScreen()
+    {
+        buttonsGrid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 2 };
+        buttonsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        buttonsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
+        buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(92)));
+        buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(52)));
+        buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var heading = new Heading { Title = "Buttons", Subtitle = "Select a button on the mouse to change what it does.", Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var manage = new Btn("Manage actions", BtnKind.Secondary);
+        manage.Click += (_, _) => ShowScreen("Actions");
+        heading.Trailing = manage;
+
+        mouseView = new MouseView { Dock = DockStyle.Fill, Margin = Padding.Empty, MappingText = GetDisplayedMapping, MappingInherited = IsInheritedInShift };
+        mouseView.Clicked += OpenSheet;
+
+        sheet = BuildSheet();
+        sheet.Visible = false;
+        sheet.Dock = DockStyle.Fill;
+        sheet.Margin = Padding.Empty;
+
+        buttonsGrid.Controls.Add(heading, 0, 0);
+        buttonsGrid.Controls.Add(BuildLayerBar(), 0, 1);
+        buttonsGrid.Controls.Add(mouseView, 0, 2);
+        buttonsGrid.Controls.Add(sheet, 1, 0);
+        buttonsGrid.SetRowSpan(sheet, 3);
+        return buttonsGrid;
+    }
+
+    // Picks which layer the cards and the action sheet edit. The mouse itself switches layers with a button
+    // bound to "Shift layer (hold)".
+    Control BuildLayerBar()
+    {
+        var bar = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = UI.Bg };
+        layerSeg = new Segmented
+        {
+            Items = new[] { "Base layer", "Shift layer" },
+            Location = new Point(UI.Px(32), UI.Px(6)),
+            Size = new Size(UI.Px(280), UI.Px(40))
+        };
+        layerHint = new TextLabel("", 9f, false, UI.TextDim) { Left = UI.Px(32 + 280 + 16) };
+        layerSeg.SelectedIndexChanged += (_, _) =>
+        {
+            editingShift = layerSeg.SelectedIndex == 1;
+            UpdateLayerHint();
+            mouseView.Invalidate();
+            if (selectedSource != null)
+            {
+                sheetHeading.Title = SheetTitle(selectedSource);
+                RebuildSheet(false);
+                sheetList.ScrollToSelected();
+            }
+        };
+        UpdateLayerHint();
+
+        var reset = new Btn("Reset to defaults", BtnKind.Secondary);
+        reset.Click += (_, _) => ResetBindings();
+        void PlaceReset() { reset.Left = bar.Width - UI.Px(32) - reset.Width; reset.Top = (bar.Height - reset.Height) / 2; }
+        bar.Resize += (_, _) => PlaceReset();
+        PlaceReset();
+
+        bar.Controls.Add(layerSeg);
+        bar.Controls.Add(layerHint);
+        bar.Controls.Add(reset);
+        return bar;
+    }
+
+    void UpdateLayerHint()
+    {
+        layerHint.Text = editingShift
+            ? "Dimmed buttons are not overridden here and keep their base action."
+            : "Give any button “Shift layer (hold)”, then hold it to use the Shift layer.";
+        layerHint.Top = (UI.Px(52) - layerHint.Height) / 2;
+    }
+
+    // Puts every button and scroll binding on both layers back to its default. Custom actions are kept.
+    void ResetBindings()
+    {
+        if (bindings.Count == 0 && shiftBindings.Count == 0) { SetStatus("Everything is already at its defaults."); return; }
+
+        var answer = MessageBox.Show(this,
+            "Reset every button and scroll binding, on both layers, to its default?\n\nYour custom actions are kept.",
+            "Reset to defaults", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes) return;
+
+        ReleaseAllHeldTargets();   // drop any held button or active shift layer before the mappings change under them
+        bindings.Clear();
+        shiftBindings.Clear();
+        SaveConfig();
+        SyncWheelDiversion(false); // defaults need no wheel diversion, so the wheel goes back to native scrolling
+        if (selectedSource != null) RebuildSheet(false);
+        mouseView.Invalidate();
+        SetStatus("All bindings reset to their defaults.");
+    }
+
+    string SheetTitle(string source) => editingShift ? source + " · Shift layer" : source;
+
+    Sheet BuildSheet()
+    {
+        var s = new Sheet();
+        var t = Column(UI.Surface);
+
+        sheetHeading = new Heading(15f) { PadX = UI.Px(20), Subtitle = "Choose what this button does" };
+        var close = new Btn("", BtnKind.Ghost, Glyph.Close) { AutoFit = false, Size = new Size(UI.Px(34), UI.Px(34)) };
+        close.Click += (_, _) => CloseSheet();
+        sheetHeading.Trailing = close;
+        AddRow(t, sheetHeading, 84);
+
+        sheetSearch = new TextField(Glyph.Search, "Search actions");
+        sheetSearch.ValueChanged += (_, _) => RebuildSheet(false);
+        sheetSearch.InputKeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) { CloseSheet(); e.Handled = true; e.SuppressKeyPress = true; } };
+        AddRow(t, sheetSearch, 56, new Padding(UI.Px(16), UI.Px(4), UI.Px(16), UI.Px(12)));
+
+        sheetList = new ItemList { EmptyText = "No actions match your search." };
+        sheetList.RowClicked += row =>
+        {
+            if (selectedSource == null || row.Tag is not string name) return;
+            if (editingShift)
+            {
+                if (name == Inherit) shiftBindings.Remove(selectedSource);
+                else shiftBindings[selectedSource] = name;
+            }
+            else bindings[selectedSource] = name;
+            SaveConfig();
+            SyncWheelDiversion(true);
+            RebuildSheet(true);
+            mouseView.Invalidate();
+            SetStatus(editingShift
+                ? $"{selectedSource} (Shift layer) → {(name == Inherit ? "same as base" : name)}"
+                : $"{selectedSource} → {name}");
+        };
+        AddRow(t, sheetList, 0, new Padding(UI.Px(8), 0, UI.Px(4), UI.Px(8)));
+
+        s.Controls.Add(t);
+        return s;
+    }
+
+    void OpenSheet(string source)
+    {
+        selectedSource = source;
+        mouseView.Selected = source;
+        sheetHeading.Title = SheetTitle(source);
+        bool wheelSource = source == ScrollUp || source == ScrollDown;
+        sheetHeading.Subtitle = wheelSource && badge.State == BadgeState.Connected && hidpp?.WheelSupported != true
+            ? "This mouse doesn't allow wheel rebinding, so this has no effect"
+            : "Choose what this button does";
+        sheetSearch.Value = "";
+        buttonsGrid.ColumnStyles[1].Width = UI.F(380);
+        sheet.Visible = true;
+        RebuildSheet(false);
+        sheetList.ScrollToSelected();
+    }
+
+    void CloseSheet()
+    {
+        selectedSource = null;
+        mouseView.Selected = null;
+        sheet.Visible = false;
+        buttonsGrid.ColumnStyles[1].Width = 0;
+    }
+
+    void RebuildSheet(bool keepScroll)
+    {
+        if (selectedSource == null) return;
+        string current = editingShift ? shiftBindings.GetValueOrDefault(selectedSource) ?? Inherit : BaseBinding(selectedSource);
+        sheetList.SetRows(BuildRows(current, sheetSearch.Value.Trim(), false, selectedSource), keepScroll);
+    }
+
+    // ── Actions screen ───────────────────────────────────────────────────────────────────────
+    Control BuildActionsScreen()
+    {
+        var grid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 2 };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(456)));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(92)));
+        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var heading = new Heading { Title = "Actions", Subtitle = "Create your own actions and see everything you can assign to a button.", Dock = DockStyle.Fill, Margin = Padding.Empty };
+        grid.Controls.Add(heading, 0, 0);
+        grid.SetColumnSpan(heading, 2);
+        grid.Controls.Add(BuildNewActionCard(), 0, 1);
+        grid.Controls.Add(BuildLibraryCard(), 1, 1);
+        return grid;
+    }
+
+    Control BuildNewActionCard()
+    {
+        var card = new Card { Dock = DockStyle.Fill, Margin = new Padding(UI.Px(32), 0, UI.Px(12), UI.Px(32)), Padding = new Padding(UI.Px(24)) };
+        var t = Column(UI.Surface);
+        var label = UI.TextDim;
+
+        AddRow(t, new TextLabel("New custom action", 12f, true), 38);
+
+        AddRow(t, new TextLabel("Name", 9f, true, label), 28);
+        nameField = new TextField(null, "e.g. Drag click");
+        nameField.ValueChanged += (_, _) => UpdateNewActionForm();
+        AddRow(t, nameField, 46, new Padding(0, 0, 0, UI.Px(6)));
+
+        AddRow(t, new TextLabel("Behavior", 9f, true, label), 32);
+        typeSeg = new Segmented { Items = new[] { "Hold", "Click", "Shortcut" } };
+        typeSeg.SelectedIndexChanged += (_, _) => UpdateNewActionForm();
+        AddRow(t, typeSeg, 46, new Padding(0, 0, 0, UI.Px(6)));
+
+        targetLabel = new TextLabel("Mouse button", 9f, true, label);
+        AddRow(t, targetLabel, 32);
+
+        var swap = new Panel { BackColor = UI.Surface };
+        targetSeg = new Segmented { Items = new[] { "Left", "Right", "Middle" }, Dock = DockStyle.Top };
+        shortcutField = new TextField(null, "Ctrl + Shift + S") { Dock = DockStyle.Top, Visible = false };
+        shortcutField.ValueChanged += (_, _) => UpdateNewActionForm();
+        swap.Controls.Add(targetSeg);
+        swap.Controls.Add(shortcutField);
+        AddRow(t, swap, 46, new Padding(0, 0, 0, UI.Px(6)));
+
+        note = new TextLabel("", 9f, false, UI.TextDim) { Wrap = true, AutoFit = false };
+        AddRow(t, note, 56, new Padding(0, UI.Px(8), 0, 0));
+
+        AddRow(t, new Panel { BackColor = UI.Surface }, 0);   // flexible spacer
+
+        var save = new Btn("Save action", BtnKind.Primary);
+        save.Click += (_, _) => SaveCustomAction();
+        AddRow(t, save, 40, null, false);
+
+        card.Controls.Add(t);
+        UpdateNewActionForm();
+        return card;
+    }
+
+    Control BuildLibraryCard()
+    {
+        var card = new Card { Dock = DockStyle.Fill, Margin = new Padding(UI.Px(12), 0, UI.Px(32), UI.Px(32)), Padding = new Padding(UI.Px(10)) };
+        var t = Column(UI.Surface);
+        AddRow(t, new TextLabel("Library", 12f, true) { PadLeft = UI.Px(12), AutoFit = false }, 48);
+
+        libraryList = new ItemList { EmptyText = "No actions yet." };
+        libraryList.DeleteClicked += row =>
+        {
+            if (row.Tag is not string name) return;
+            customActions.RemoveAll(a => a.Name == name);
+            foreach (var key in bindings.Where(p => p.Value == name).Select(p => p.Key).ToList()) bindings.Remove(key);
+            foreach (var key in shiftBindings.Where(p => p.Value == name).Select(p => p.Key).ToList()) shiftBindings.Remove(key);
+            SaveConfig();
+            SyncWheelDiversion(false);
+            RefreshLibrary();
+            mouseView.Invalidate();
+            SetStatus($"Deleted “{name}”.");
+        };
+        AddRow(t, libraryList, 0);
+        card.Controls.Add(t);
+        return card;
+    }
+
+    void RefreshLibrary() => libraryList.SetRows(BuildRows(null, "", true), true);
+
+    void UpdateNewActionForm()
+    {
+        bool keyboard = typeSeg.SelectedIndex == 2;
+        targetSeg.Visible = !keyboard;
+        shortcutField.Visible = keyboard;
+        targetLabel.Text = keyboard ? "Shortcut" : "Mouse button";
+        note.ForeColor = UI.TextDim;
+        note.Text = typeSeg.SelectedIndex switch
+        {
+            0 => "Keeps the mouse button pressed for as long as you hold the physical button. Good for dragging.",
+            1 => "Sends a single click each time you press the physical button.",
+            _ => "Use Ctrl, Shift, Alt or Win with a letter, number, F1–F24 or an arrow key. For example: Win + Shift + S."
+        };
+    }
+
+    void ShowNote(string text, Color color)
+    {
+        note.Text = text;
+        note.ForeColor = color;
+    }
+
+    void SaveCustomAction()
+    {
+        string name = nameField.Value.Trim();
+        int type = typeSeg.SelectedIndex;
+
+        if (name.Length == 0) { ShowNote("Give the action a name first.", UI.Danger); nameField.FocusInput(); return; }
+        if (actions.ContainsKey(name)) { ShowNote($"“{name}” is already a built-in action. Pick another name.", UI.Danger); nameField.FocusInput(); return; }
+
+        string? mouse = null, key = null;
+        if (type == 2)
+        {
+            key = shortcutField.Value.Trim();
+            if (!TryParseShortcut(key, out _, out var error)) { ShowNote(error ?? "That shortcut isn't valid.", UI.Danger); shortcutField.FocusInput(); return; }
+        }
+        else mouse = TargetNames[Math.Max(0, targetSeg.SelectedIndex)];
+
+        customActions.RemoveAll(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        customActions.Add(new CustomAction(name, type, mouse, key));
+        SaveConfig();
+
+        nameField.Value = "";
+        shortcutField.Value = "";
+        ShowNote($"Saved “{name}”. You can now assign it to any button.", UI.Good);
+        RefreshLibrary();
+    }
+
+    // ── shared list content ──────────────────────────────────────────────────────────────────
+    // forSource is set when the list is for assigning a button (not the library): it hides actions that make no
+    // sense there and, on the shift layer, adds the "Same as base layer" row.
+    List<ListRow> BuildRows(string? selectedName, string filter, bool deletable, string? forSource = null)
+    {
+        var all = actions.Values.Concat(customActions.Select(c => c.ToDef())).ToList();
+        if (forSource != null)
+        {
+            // A layer switch needs a diverted button that has a press and a release: not the wheel, not left/right click.
+            bool cannotShift = forSource is ScrollUp or ScrollDown or "Left click" or "Right click";
+            if (editingShift || cannotShift) all.RemoveAll(a => a.Name == ShiftHold);
+            if (editingShift)
+                all.Insert(0, new ActionDef(Inherit, "Layers", "Layer", "Do whatever this button does on the base layer", null, null));
+        }
+        all = all.Where(a => filter.Length == 0 || UI.Has(a.Name, filter) || UI.Has(a.Category, filter) || UI.Has(a.Detail, filter)).ToList();
+
+        var rows = new List<ListRow>();
+        foreach (var category in all.Select(a => a.Category).Distinct()
+                     .OrderBy(c => { int i = Array.IndexOf(CategoryOrder, c); return i < 0 ? 99 : i; }))
+        {
+            rows.Add(new ListRow { Kind = RowKind.Header, Title = category });
+            foreach (var a in all.Where(a => a.Category == category))
+                rows.Add(new ListRow
+                {
+                    Kind = RowKind.Item, Title = a.Name, Subtitle = a.Detail, Tag = a.Name,
+                    Selected = a.Name == selectedName,
+                    Deletable = deletable && category == "Custom actions"
+                });
+        }
+        return rows;
+    }
+
+    string GetDisplayedMapping(string source) =>
+        editingShift && shiftBindings.TryGetValue(source, out var over) ? over : BaseBinding(source);
+
+    bool IsInheritedInShift(string source) => editingShift && !shiftBindings.ContainsKey(source);
+
+    // ── remapping toggle ─────────────────────────────────────────────────────────────────────
+    async void OnRemapToggled(bool enable)
+    {
+        if (toggling) return;
+        toggling = true;
+        remapSwitch.Busy = true;
+        try
+        {
+            if (!enable) ReleaseAllHeldTargets();
+            bool ok = hidpp != null && await hidpp.SetInterceptionAsync(enable);
+            if (ok)
+            {
+                running = enable;
+                SetStatus(running ? "Custom button actions are on." : "Custom buttons are off. The MX Ergo buttons behave natively.");
+                SyncWheelDiversion(false);
+            }
+            else SetStatus("Couldn't change button interception. Is the MX Ergo connected?");
+        }
+        catch (Exception ex) { SetStatus("Couldn't change button interception: " + ex.Message); }
+        finally
+        {
+            toggling = false;
+            remapSwitch.Busy = false;
+            remapSwitch.Checked = running;
+        }
+    }
+
+    // ── button handling ──────────────────────────────────────────────────────────────────────
+    // Which action a source runs right now: the shift layer's override while any shift button is held, else the base.
+    string ResolveBinding(string source) =>
+        shiftHolders.Count > 0 && shiftBindings.TryGetValue(source, out var over) ? over : BaseBinding(source);
+
+    void HandleButton(string source, bool pressed)
+    {
+        // Always process release, even if interception was disabled meanwhile.
+        if (!pressed)
+        {
+            ReleaseSource(source);
+            return;
+        }
+
+        if (!running || toggling || activeMouseTargets.ContainsKey(source) || shiftHolders.Contains(source)) return;
+
+        // Resolved once, at press time, so the release below always undoes what this press did even if the
+        // layer changed while the button was held.
+        string actionName = ResolveBinding(source);
+        if (actionName == ShiftHold)
+        {
+            if (shiftHolders.Count == 0) SetStatus("Shift layer active.");
+            shiftHolders.Add(source);
+            return;
+        }
+
+        ExecuteAction(source, actionName, allowHold: true);
+    }
+
+    // Runs one action. allowHold is false for sources with no release event (wheel notches), where a
+    // "hold" action degrades to a click instead of getting stuck down.
+    void ExecuteAction(string source, string actionName, bool allowHold)
+    {
+        if (actionName == "Unassigned" || actionName == "Precision Mode" || actionName == Inherit || actionName == ShiftHold) return;
+
+        var def = GetActionMap().GetValueOrDefault(actionName);
+        if (def == null) return;
+
+        if (def.Kind == "Keyboard shortcut")
+        {
+            const string prefix = "Keyboard shortcut · ";
+            string text = def.Detail.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? def.Detail.Substring(prefix.Length) : def.Detail;
+            if (TryParseShortcut(text, out var keys, out _)) SendShortcut(keys);
+            return;
+        }
+
+        if (def.Kind == "System" && (actionName == "Volume up" || actionName == "Volume down"))
+        {
+            byte volumeKey = actionName == "Volume up" ? (byte)0xAF : (byte)0xAE;
+            keybd_event(volumeKey, 0, 0, UIntPtr.Zero);
+            keybd_event(volumeKey, 0, 2, UIntPtr.Zero);
+            return;
+        }
+
+        if (def.Kind == "Mouse wheel")
+        {
+            // One notch per trigger. The tilt buttons are diverted, so their native horizontal scroll is gone
+            // and these actions are what make them scroll sideways again.
+            switch (actionName)
+            {
+                case ScrollUp: SendMouseWheel(120); break;
+                case ScrollDown: SendMouseWheel(-120); break;
+                case ScrollLeft: SendMouseHWheel(-120); break;
+                case ScrollRight: SendMouseHWheel(120); break;
+            }
+            return;
+        }
+
+        string? target = null;
+        bool click = false;
+
+        // Custom actions: type 0 = hold, type 1 = click.
+        if (def.CustomType == 0)
+        {
+            target = def.Target;
+        }
+        else if (def.CustomType == 1)
+        {
+            target = def.Target;
+            click = true;
+        }
+        else
+        {
+            // Built-in mouse actions.
+            switch (actionName)
+            {
+                case "Left click": target = "Left mouse button"; click = true; break;
+                case "Right click": target = "Right mouse button"; click = true; break;
+                case "Middle button": target = "Middle mouse button"; click = true; break;
+                case "Forward": target = "Forward mouse button"; click = true; break;
+                case "Back": target = "Back mouse button"; click = true; break;
+                case "Left button (hold)": target = "Left mouse button"; break;
+                case "Right button (hold)": target = "Right mouse button"; break;
+                case "Middle button (hold)": target = "Middle mouse button"; break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(target)) return;
+
+        if (click || !allowHold)
+        {
+            SendMouseTarget(target, true);
+            SendMouseTarget(target, false);
+        }
+        else
+        {
+            // Remember the target per source (before sending down) so the release cannot hit a different button.
+            activeMouseTargets[source] = target;
+            int count = heldTargetCounts.GetValueOrDefault(target);
+            heldTargetCounts[target] = count + 1;
+            if (count == 0) SendMouseTarget(target, true);
+        }
+    }
+
+    // ── scroll wheel ─────────────────────────────────────────────────────────────────────────
+    // While the wheel is diverted the mouse sends no native scroll, so every movement arrives here as a delta in
+    // notches (positive = up; one event per notch on the MX Ergo). A source is "Scroll up" or "Scroll down" by direction.
+    //  • Bound to a scroll action (including the default, which is itself): re-injected one notch per event, so
+    //    scrolling feels the same, and binding Scroll up to "Scroll down" inverts the wheel.
+    //  • Bound to anything else: runs once per full notch, so a fast spin repeats it and a fingertip nudge doesn't.
+    void HandleWheel(int delta)
+    {
+        if (delta == 0) return;
+        int mult = Math.Max(1, hidpp?.WheelMultiplier ?? 1);
+        int dir = Math.Sign(delta);
+        string source = dir > 0 ? ScrollUp : ScrollDown;
+
+        // Not remapping (switched off, or mid-toggle): behave like an ordinary wheel.
+        string action = !running || toggling ? source : ResolveBinding(source);
+
+        if (action == ScrollUp || action == ScrollDown)
+        {
+            wheelAccum = 0;
+            wheelInject += Math.Abs(delta) * 120 * (action == ScrollUp ? 1 : -1);
+            int send = wheelInject / mult;
+            wheelInject -= send * mult;
+            if (send != 0) SendMouseWheel(send);
+            return;
+        }
+
+        wheelInject = 0;
+        if (action == "Unassigned" || action == Inherit || action == ShiftHold) { wheelAccum = 0; return; }
+
+        if (wheelAccum != 0 && Math.Sign(wheelAccum) != dir) wheelAccum = 0;   // turned round: start counting again
+        wheelAccum += delta;
+        while (Math.Abs(wheelAccum) >= mult)
+        {
+            wheelAccum -= dir * mult;
+            ExecuteAction(source, action, allowHold: false);
+        }
+    }
+
+    // The wheel only needs diverting when something would actually change; otherwise Windows keeps scrolling it
+    // natively and this app is out of the loop. Both layers count, but the shift layer only matters if some
+    // button is set to switch to it.
+    bool WheelNeeded()
+    {
+        bool shiftReachable = DivertedButtons.Any(b => BaseBinding(b) == ShiftHold);
+        foreach (var source in new[] { ScrollUp, ScrollDown })
+        {
+            if (BaseBinding(source) != source) return true;
+            if (shiftReachable && shiftBindings.TryGetValue(source, out var over) && over != source) return true;
+        }
+        return false;
+    }
+
+    // Brings the device in line with WheelNeeded(). Calls made while one is in flight are coalesced into a re-run.
+    async void SyncWheelDiversion(bool warn)
+    {
+        if (wheelSyncRunning) { wheelSyncAgain = true; return; }
+        wheelSyncRunning = true;
+        try
+        {
+            do
+            {
+                wheelSyncAgain = false;
+                var dev = hidpp;
+                if (dev == null) break;
+                bool need = running && WheelNeeded();
+                bool ok = await dev.SetWheelDiversionAsync(need);
+                if (need && warn && badge.State == BadgeState.Connected)
+                {
+                    if (!dev.WheelSupported) SetStatus("This MX Ergo doesn't expose the wheel feature (0x2130), so the scroll wheel can't be rebound.");
+                    else if (!ok) SetStatus("Couldn't take over the scroll wheel; it keeps scrolling normally.");
+                }
+                if (!need) { wheelAccum = 0; wheelInject = 0; }
+            } while (wheelSyncAgain);
+        }
+        catch { }
+        finally { wheelSyncRunning = false; }
+    }
+
+    void ReleaseSource(string source)
+    {
+        if (shiftHolders.Remove(source) && shiftHolders.Count == 0) SetStatus("Shift layer released.");
+        if (!activeMouseTargets.Remove(source, out var target)) return;
+        int count = heldTargetCounts.GetValueOrDefault(target) - 1;
+        if (count <= 0)
+        {
+            heldTargetCounts.Remove(target);
+            SendMouseTarget(target, false);
+        }
+        else heldTargetCounts[target] = count;
+    }
+
+    // Safe to call repeatedly: releases every held synthetic target, drops the shift layer and clears all bookkeeping.
+    void ReleaseAllHeldTargets()
+    {
+        var targets = heldTargetCounts.Keys.ToList();
+        activeMouseTargets.Clear();
+        heldTargetCounts.Clear();
+        shiftHolders.Clear();
+        wheelAccum = 0; wheelInject = 0;
+        foreach (var target in targets) SendMouseTarget(target, false);
+    }
+
+    // ── keyboard shortcuts ───────────────────────────────────────────────────────────────────
+    // Sent as real key events rather than SendKeys, because SendKeys cannot press the Windows key. That is why
+    // "Screenshot" (Win + Shift + S) and "Task view" (Win + Tab) used to do nothing.
+    static readonly Dictionary<string, byte> KeyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["ctrl"] = 0x11, ["control"] = 0x11, ["shift"] = 0x10, ["alt"] = 0x12, ["win"] = 0x5B, ["windows"] = 0x5B,
+        ["tab"] = 0x09, ["enter"] = 0x0D, ["return"] = 0x0D, ["esc"] = 0x1B, ["escape"] = 0x1B, ["space"] = 0x20,
+        ["backspace"] = 0x08, ["delete"] = 0x2E, ["del"] = 0x2E, ["insert"] = 0x2D, ["home"] = 0x24, ["end"] = 0x23,
+        ["pageup"] = 0x21, ["pgup"] = 0x21, ["pagedown"] = 0x22, ["pgdn"] = 0x22,
+        ["left"] = 0x25, ["up"] = 0x26, ["right"] = 0x27, ["down"] = 0x28, ["printscreen"] = 0x2C, ["prtsc"] = 0x2C,
+    };
+
+    static bool TryParseShortcut(string text, out List<byte> keys, out string? error)
+    {
+        keys = new List<byte>();
+        error = null;
+        var parts = text.Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) { error = "Enter a shortcut, like Ctrl + Shift + S."; return false; }
+
+        foreach (var part in parts)
+        {
+            char c = part[0];
+            if (KeyNames.TryGetValue(part, out var vk)) keys.Add(vk);
+            else if (part.Length == 1 && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')))
+                keys.Add((byte)char.ToUpperInvariant(c));
+            else if ((c == 'F' || c == 'f') && int.TryParse(part.Substring(1), out int n) && n >= 1 && n <= 24)
+                keys.Add((byte)(0x6F + n));
+            else { error = $"Don't recognise “{part}”. Try Ctrl, Shift, Alt, Win, a letter, a number or F1–F24."; return false; }
+        }
+        return true;
+    }
+
+    static uint ExtendedFlag(byte vk) => (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x5B ? 1u : 0u;
+
+    static void SendShortcut(List<byte> keys)
+    {
+        foreach (var k in keys) keybd_event(k, 0, ExtendedFlag(k), UIntPtr.Zero);
+        for (int i = keys.Count - 1; i >= 0; i--) keybd_event(keys[i], 0, ExtendedFlag(keys[i]) | 2u, UIntPtr.Zero);
+    }
+
+    void SendMouseTarget(string? target, bool down)
+    {
+        string name = target ?? "";
+
+        uint flag;
+        uint data = 0;
+
+        if (name.StartsWith("Left", StringComparison.OrdinalIgnoreCase))
+            flag = down ? 0x0002u : 0x0004u;
+        else if (name.StartsWith("Right", StringComparison.OrdinalIgnoreCase))
+            flag = down ? 0x0008u : 0x0010u;
+        else if (name.StartsWith("Middle", StringComparison.OrdinalIgnoreCase))
+            flag = down ? 0x0020u : 0x0040u;
+        else if (name.StartsWith("Forward", StringComparison.OrdinalIgnoreCase))
+        {
+            flag = down ? 0x0080u : 0x0100u;
+            data = 2; // XBUTTON2
+        }
+        else if (name.StartsWith("Back", StringComparison.OrdinalIgnoreCase))
+        {
+            flag = down ? 0x0080u : 0x0100u;
+            data = 1; // XBUTTON1
+        }
+        else
+            return;
+
+        mouse_event(flag, 0, 0, data, UIntPtr.Zero);
+    }
+
+    // MOUSEEVENTF_WHEEL; 120 = one notch forward (up). Smaller amounts are fine and give smooth scrolling.
+    static void SendMouseWheel(int amount) => mouse_event(0x0800, 0, 0, unchecked((uint)amount), UIntPtr.Zero);
+
+    // MOUSEEVENTF_HWHEEL; positive = right.
+    static void SendMouseHWheel(int amount) => mouse_event(0x1000, 0, 0, unchecked((uint)amount), UIntPtr.Zero);
+
+    [DllImport("user32.dll")]
+    static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    [DllImport("user32.dll")]
+    static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+
+    // ── bindings & catalog ───────────────────────────────────────────────────────────────────
+    // The base-layer action for a source: the user's choice, else the default.
+    string BaseBinding(string source) =>
+        bindings.TryGetValue(source, out var v) ? v : DefaultMappings.GetValueOrDefault(source, "Unassigned");
+
+    Dictionary<string, ActionDef> GetActionMap()
+    {
+        var map = new Dictionary<string, ActionDef>(actions);
+        foreach (var custom in customActions) map[custom.Name] = custom.ToDef();
+        return map;
+    }
+
+    // Drops bindings that point at an action which no longer exists (deleted, or removed from the catalog).
+    void PruneBindings()
+    {
+        var known = GetActionMap();
+        foreach (var key in bindings.Where(p => !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
+            bindings.Remove(key);
+        foreach (var key in shiftBindings.Where(p => !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
+            shiftBindings.Remove(key);
+    }
+
+    void BuildActionCatalog()
+    {
+        // Layers
+        Add(ShiftHold, "Layers", "Layer", "Hold to use the Shift layer's actions on every other button");
+        // Recommended
+        Add("Forward", "Recommended", "Mouse button", "Browser forward");
+        Add("Back", "Recommended", "Mouse button", "Browser back");
+        Add("Volume up", "Recommended", "System", "Increase system volume");
+        Add("Volume down", "Recommended", "System", "Decrease system volume");
+        Add("Paste", "Recommended", "Keyboard shortcut", "Ctrl + V");
+        Add("Redo", "Recommended", "Keyboard shortcut", "Ctrl + Y");
+        // Mouse
+        Add("Left click", "Mouse", "Mouse button", "Left mouse button click");
+        Add("Right click", "Mouse", "Mouse button", "Right mouse button click");
+        Add("Middle button", "Mouse", "Mouse button", "Middle click");
+        Add("Left button (hold)", "Mouse", "Mouse button", "Holds the left button while pressed");
+        Add("Right button (hold)", "Mouse", "Mouse button", "Holds the right button while pressed");
+        Add("Middle button (hold)", "Mouse", "Mouse button", "Holds the middle button while pressed");
+        Add(ScrollUp, "Mouse", "Mouse wheel", "Scrolls up");
+        Add(ScrollDown, "Mouse", "Mouse wheel", "Scrolls down");
+        Add(ScrollLeft, "Mouse", "Mouse wheel", "Scrolls left");
+        Add(ScrollRight, "Mouse", "Mouse wheel", "Scrolls right");
+        // Keyboard
+        Add("Copy", "Keyboard", "Keyboard shortcut", "Ctrl + C");
+        Add("Cut", "Keyboard", "Keyboard shortcut", "Ctrl + X");
+        Add("Undo", "Keyboard", "Keyboard shortcut", "Ctrl + Z");
+        Add("Select all", "Keyboard", "Keyboard shortcut", "Ctrl + A");
+        Add("Screenshot", "Keyboard", "Keyboard shortcut", "Win + Shift + S");
+        Add("Task view", "Keyboard", "Keyboard shortcut", "Win + Tab");
+        // Utility
+        Add("Unassigned", "Utility", "Utility", "Do nothing");
+    }
+
+    void Add(string name, string category, string kind, string detail) => actions[name] = new ActionDef(name, category, kind, detail, null, null);
+
+    // ── persistence ──────────────────────────────────────────────────────────────────────────
+    void SaveConfig()
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(configPath)!);
+            System.IO.File.WriteAllText(configPath, JsonSerializer.Serialize(new Config { Bindings = bindings, ShiftBindings = shiftBindings, CustomActions = customActions }, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+
+    void LoadConfig()
+    {
+        try
+        {
+            if (!System.IO.File.Exists(configPath)) return;
+            var c = JsonSerializer.Deserialize<Config>(System.IO.File.ReadAllText(configPath));
+            if (c?.Bindings != null) foreach (var x in c.Bindings) bindings[x.Key] = x.Value;
+            if (c?.ShiftBindings != null) foreach (var x in c.ShiftBindings) shiftBindings[x.Key] = x.Value;
+            if (c?.CustomActions != null) customActions.AddRange(c.CustomActions);
+        }
+        catch { }
+    }
+}
+
+public record ActionDef(string Name, string Category, string Kind, string Detail, int? CustomType, string? Target);
+
+public sealed class CustomAction
+{
+    public string Name { get; set; } = ""; public int Type { get; set; } public string? MouseTarget { get; set; } public string? Shortcut { get; set; }
+    public CustomAction() { }
+    public CustomAction(string n, int t, string? m, string? k) { Name = n; Type = t; MouseTarget = m; Shortcut = k; }
+    public string Description => Type == 2 ? "Keyboard shortcut · " + Shortcut : (Type == 0 ? "Hold native " : "Click native ") + MouseTarget;
+    public ActionDef ToDef() => new(Name, "Custom actions", Type == 2 ? "Keyboard shortcut" : "Mouse button", Description, Type, MouseTarget);
+}
+
+public sealed class Config
+{
+    public Dictionary<string, string> Bindings { get; set; } = new();
+    public Dictionary<string, string> ShiftBindings { get; set; } = new();   // absent in older configs: loads empty
+    public List<CustomAction> CustomActions { get; set; } = new();
+}

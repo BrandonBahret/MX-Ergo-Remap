@@ -1,0 +1,116 @@
+﻿MX Ergo HID++ controls and host information probe
+Generated: 2026-11-30 00:31:11
+Receiver: Logitech Unifying USB receiver VID_046D PID_C52B
+Device slot: 0x01
+Feature indexes discovered by prior read-only probe: Reprogrammable Controls V4 = 0x0A; Change Host = 0x15
+READ-ONLY: Queries button inventory and host information. Does not divert buttons, change mappings, or switch hosts.
+
+=== BUTTON COUNT (feature 0x0A, function 0) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 01 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Closing device
+
+Parsed button count: 9
+=== BUTTON INDEX 0 (feature 0x0A, function 1) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 11 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 11 00 50 00 38 11 00 01 01 00 00 00 00 00 00 00 00
+Closing device
+
+=== BUTTON INDEX 1 (feature 0x0A, function 1) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 11 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 11 00 51 00 39 11 00 01 01 00 00 00 00 00 00 00 00
+Closing device
+
+=== BUTTON INDEX 2 (feature 0x0A, function 1) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 11 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 11 00 52 00 3A 71 00 02 03 01 00 00 00 00 00 00 00
+Closing device
+
+=== BUTTON INDEX 3 (feature 0x0A, function 1) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 11 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 11 00 53 00 3C 71 00 02 03 01 00 00 00 00 00 00 00
+Closing device
+
+=== BUTTON INDEX 4 (feature 0x0A, function 1) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 11 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 11 00 56 00 3E 71 00 02 03 01 00 00 00 00 00 00 00
+Closing device
+
+=== BUTTON INDEX 5 (feature 0x0A, function 1) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 11 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 11 00 ED 00 C4 71 00 02 03 01 00 00 00 00 00 00 00
+Closing device
+
+=== BUTTON INDEX 6 (feature 0x0A, function 1) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 11 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 11 00 5B 00 3F 71 00 02 03 01 00 00 00 00 00 00 00
+Closing device
+
+=== BUTTON INDEX 7 (feature 0x0A, function 1) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 11 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 11 00 5D 00 40 71 00 02 03 01 00 00 00 00 00 00 00
+Closing device
+
+=== BUTTON INDEX 8 (feature 0x0A, function 1) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 0A 11 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 0A 11 00 D7 00 B4 A0 00 03 00 03 00 00 00 00 00 00 00
+Closing device
+
+=== CHANGE HOST INFO (feature 0x15, function 0) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 15 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 15 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Closing device
+
+=== CHANGE HOST COOKIES (feature 0x15, function 2) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 15 21 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 15 21 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Closing device
+

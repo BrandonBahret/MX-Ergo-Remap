@@ -1,0 +1,56 @@
+﻿MX Ergo HID++ read-only feature probe
+Generated: 2026-11-30 00:30:02
+Target receiver: Logitech Unifying USB receiver VID_046D PID_C52B
+Expected paired-device slot: 0x01 (based on MX Ergo receiver diagnostics)
+This script sends HID++ feature-discovery queries only. It does not change button mappings or host channel.
+
+=== DEVICE LIST ===
+046D/C52B: Logitech - USB Receiver
+  vendorId:      0x046D
+  productId:     0xC52B
+  usagePage:     0xFF00
+  usage:         0x0001
+  serial_number:  
+  interface:     2 
+  bus_type:      USB (1) 
+  path: \\?\HID#VID_046D&PID_C52B&MI_02&Col01#7&1ee24dc&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}
+
+046D/C52B: Logitech - USB Receiver
+  vendorId:      0x046D
+  productId:     0xC52B
+  usagePage:     0xFF00
+  usage:         0x0002
+  serial_number:  
+  interface:     2 
+  bus_type:      USB (1) 
+  path: \\?\HID#VID_046D&PID_C52B&MI_02&Col02#7&1ee24dc&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}
+
+046D/C52B: Logitech - USB Receiver
+  vendorId:      0x046D
+  productId:     0xC52B
+  usagePage:     0xFF00
+  usage:         0x0004
+  serial_number:  
+  interface:     2 
+  bus_type:      USB (1) 
+  path: \\?\HID#VID_046D&PID_C52B&MI_02&Col03#7&1ee24dc&0&0002#{4d1e55b2-f16f-11cf-88cb-001111000030}
+
+
+=== Reprogrammable Controls V4 (0x1B04) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 00 01 1B 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 00 01 0A 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00
+Closing device
+
+=== Change Host (0x1814) ===
+Opening device, vid/pid:0x046D/0xC52B, usagePage/usage: FF00/2
+Device opened
+Writing output report of 20-bytes...wrote 20 bytes:
+ 11 01 00 01 18 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Reading up to 20-byte input report, 2000 msec timeout...read 20 bytes:
+ 11 01 00 01 15 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00
+Closing device
+
