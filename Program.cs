@@ -25,8 +25,12 @@ public sealed class MainForm : Form
     // Two layers. `bindings` is the base layer; `shiftBindings` only holds overrides, anything missing inherits the base.
     readonly Dictionary<string, string> bindings = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, string> shiftBindings = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, string> doubleTapBindings = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, string> shiftDoubleTapBindings = new(StringComparer.OrdinalIgnoreCase);
     // Sources currently holding "Shift layer (hold)". The shift layer is active while this is non-empty.
     readonly HashSet<string> shiftHolders = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, ButtonPress> buttonPresses = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, PendingTap> pendingTaps = new(StringComparer.OrdinalIgnoreCase);
     readonly List<CustomAction> customActions = new();
     readonly Dictionary<string, ActionDef> actions = new();
     // Synthetic mouse targets held on behalf of each physical source, plus how many sources hold each target.
@@ -57,6 +61,7 @@ public sealed class MainForm : Form
     const string ScrollUp = "Scroll up", ScrollDown = "Scroll down", ScrollLeft = "Scroll left", ScrollRight = "Scroll right";
     const string ShiftHold = "Shift layer (hold)";
     const string Inherit = "Same as base layer";       // pseudo-action: removes a shift-layer override
+    const int DoubleTapWindowMs = 300;
     static readonly string[] DivertedButtons = { "Middle button", "Back", "Forward", "Precision Mode", "Wheel tilt left", "Wheel tilt right" };
 
     static readonly string[] CategoryOrder = { "Layers", "Recommended", "Mouse", "Keyboard", "Utility", "Custom actions" };
@@ -77,6 +82,7 @@ public sealed class MainForm : Form
     Heading sheetHeading = null!;
     TextField sheetSearch = null!;
     ItemList sheetList = null!;
+    Segmented gestureSeg = null!;
 
     ItemList libraryList = null!;
     TextField librarySearch = null!;
@@ -421,19 +427,22 @@ public sealed class MainForm : Form
         layerHint.Top = (UI.Px(52) - layerHint.Height) / 2;
     }
 
-    // Puts every button and scroll binding on both layers back to its default. Custom actions are kept.
+    // Puts every button, scroll, and double-tap binding on both layers back to its default. Custom actions are kept.
     void ResetBindings()
     {
-        if (bindings.Count == 0 && shiftBindings.Count == 0) { SetStatus("Everything is already at its defaults."); return; }
+        if (bindings.Count == 0 && shiftBindings.Count == 0 && doubleTapBindings.Count == 0 && shiftDoubleTapBindings.Count == 0)
+        { SetStatus("Everything is already at its defaults."); return; }
 
         var answer = MessageBox.Show(this,
-            "Reset every button and scroll binding, on both layers, to its default?\n\nYour custom actions are kept.",
+            "Reset every button, scroll, and double-tap binding, on both layers, to its default?\n\nYour custom actions are kept.",
             "Reset to defaults", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes) return;
 
         ReleaseAllHeldTargets();   // drop any held button or active shift layer before the mappings change under them
         bindings.Clear();
         shiftBindings.Clear();
+        doubleTapBindings.Clear();
+        shiftDoubleTapBindings.Clear();
         SaveConfig();
         SyncWheelDiversion(false); // defaults need no wheel diversion, so the wheel goes back to native scrolling
         if (selectedSource != null) RebuildSheet(false);
@@ -489,6 +498,16 @@ public sealed class MainForm : Form
         sheetHeading.Trailing = close;
         AddRow(t, sheetHeading, 84);
 
+        gestureSeg = new Segmented { Items = new[] { "Single press", "Double-tap" }, Dock = DockStyle.Fill };
+        gestureSeg.SelectedIndexChanged += (_, _) =>
+        {
+            if (selectedSource == null) return;
+            UpdateSheetSubtitle(selectedSource);
+            RebuildSheet(false);
+            sheetList.ScrollToSelected();
+        };
+        AddRow(t, gestureSeg, 44, new Padding(UI.Px(16), UI.Px(4), UI.Px(16), UI.Px(4)));
+
         sheetSearch = new TextField(Glyph.Search, "Search actions");
         sheetSearch.ValueChanged += (_, _) => RebuildSheet(false);
         sheetSearch.InputKeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) { CloseSheet(); e.Handled = true; e.SuppressKeyPress = true; } };
@@ -498,7 +517,17 @@ public sealed class MainForm : Form
         sheetList.RowClicked += row =>
         {
             if (selectedSource == null || row.Tag is not string name) return;
-            if (editingShift)
+            bool doubleTap = gestureSeg.SelectedIndex == 1;
+            if (doubleTap)
+            {
+                if (editingShift)
+                {
+                    if (name == Inherit) shiftDoubleTapBindings.Remove(selectedSource);
+                    else shiftDoubleTapBindings[selectedSource] = name;
+                }
+                else doubleTapBindings[selectedSource] = name;
+            }
+            else if (editingShift)
             {
                 if (name == Inherit) shiftBindings.Remove(selectedSource);
                 else shiftBindings[selectedSource] = name;
@@ -508,9 +537,10 @@ public sealed class MainForm : Form
             SyncWheelDiversion(true);
             RebuildSheet(true);
             mouseView.Invalidate();
+            string gesture = doubleTap ? "Double-tap" : "Single press";
             SetStatus(editingShift
-                ? $"{selectedSource} (Shift layer) → {(name == Inherit ? "same as base" : name)}"
-                : $"{selectedSource} → {name}");
+                ? $"{selectedSource} ({gesture}, Shift layer) → {(name == Inherit ? "same as base" : name)}"
+                : $"{selectedSource} ({gesture}) → {name}");
         };
         AddRow(t, sheetList, 0, new Padding(UI.Px(8), 0, UI.Px(4), UI.Px(8)));
 
@@ -523,15 +553,33 @@ public sealed class MainForm : Form
         selectedSource = source;
         mouseView.Selected = source;
         sheetHeading.Title = SheetTitle(source);
-        bool wheelSource = source == ScrollUp || source == ScrollDown;
-        sheetHeading.Subtitle = wheelSource && badge.State == BadgeState.Connected && hidpp?.WheelSupported != true
-            ? "This mouse doesn't allow wheel rebinding, so this has no effect"
-            : "Choose what this button does";
+        gestureSeg.SelectedIndex = 0;
+        gestureSeg.Visible = SupportsDoubleTap(source);
+        UpdateSheetSubtitle(source);
         sheetSearch.Value = "";
         buttonsGrid.ColumnStyles[1].Width = UI.F(380);
         sheet.Visible = true;
         RebuildSheet(false);
         sheetList.ScrollToSelected();
+    }
+
+    static bool SupportsDoubleTap(string source) =>
+        source is not (ScrollUp or ScrollDown or "Left click" or "Right click");
+
+    void UpdateSheetSubtitle(string source)
+    {
+        bool wheelSource = source == ScrollUp || source == ScrollDown;
+        string singleAction = GetDisplayedMapping(source);
+        bool singleActionIsHold = singleAction == ShiftHold || IsHoldAction(singleAction);
+        sheetHeading.Subtitle = wheelSource && badge.State == BadgeState.Connected && hidpp?.WheelSupported != true
+            ? "This mouse doesn't allow wheel rebinding, so this has no effect"
+            : gestureSeg.SelectedIndex == 1
+                ? "Choose the action for two quick taps"
+                : SupportsDoubleTap(source) && GetDisplayedDoubleTapMapping(source) != "Unassigned"
+                    ? singleActionIsHold
+                        ? "Hold actions stay immediate when double-tap is assigned"
+                        : $"Single presses wait up to {DoubleTapWindowMs} ms for a double-tap"
+                    : "Choose what this button does";
     }
 
     void CloseSheet()
@@ -545,8 +593,11 @@ public sealed class MainForm : Form
     void RebuildSheet(bool keepScroll)
     {
         if (selectedSource == null) return;
-        string current = editingShift ? shiftBindings.GetValueOrDefault(selectedSource) ?? Inherit : BaseBinding(selectedSource);
-        sheetList.SetRows(BuildRows(current, sheetSearch.Value.Trim(), false, selectedSource), keepScroll);
+        bool doubleTap = gestureSeg.SelectedIndex == 1;
+        string current = doubleTap
+            ? editingShift ? shiftDoubleTapBindings.GetValueOrDefault(selectedSource) ?? Inherit : BaseDoubleTapBinding(selectedSource)
+            : editingShift ? shiftBindings.GetValueOrDefault(selectedSource) ?? Inherit : BaseBinding(selectedSource);
+        sheetList.SetRows(BuildRows(current, sheetSearch.Value.Trim(), false, selectedSource, 0, doubleTap), keepScroll);
     }
 
     // ── Actions screen ───────────────────────────────────────────────────────────────────────
@@ -666,6 +717,8 @@ public sealed class MainForm : Form
             customActions.RemoveAll(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             foreach (var key in bindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) bindings.Remove(key);
             foreach (var key in shiftBindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) shiftBindings.Remove(key);
+            foreach (var key in doubleTapBindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) doubleTapBindings.Remove(key);
+            foreach (var key in shiftDoubleTapBindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) shiftDoubleTapBindings.Remove(key);
             if (editingActionName?.Equals(name, StringComparison.OrdinalIgnoreCase) == true) ResetActionEditor();
             SaveConfig();
             SyncWheelDiversion(false);
@@ -858,6 +911,10 @@ public sealed class MainForm : Form
                 bindings[binding.Key] = name;
             foreach (var binding in shiftBindings.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
                 shiftBindings[binding.Key] = name;
+            foreach (var binding in doubleTapBindings.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
+                doubleTapBindings[binding.Key] = name;
+            foreach (var binding in shiftDoubleTapBindings.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
+                shiftDoubleTapBindings[binding.Key] = name;
         }
         customActions.RemoveAll(a => a.Name.Equals(previousName ?? name, StringComparison.OrdinalIgnoreCase));
         customActions.Add(new CustomAction(name, type, mouse, key));
@@ -880,7 +937,7 @@ public sealed class MainForm : Form
     // ── shared list content ──────────────────────────────────────────────────────────────────
     // forSource is set when the list is for assigning a button (not the library): it hides actions that make no
     // sense there and, on the shift layer, adds the "Same as base layer" row.
-    List<ListRow> BuildRows(string? selectedName, string filter, bool deletable, string? forSource = null, int libraryScopeIndex = 0)
+    List<ListRow> BuildRows(string? selectedName, string filter, bool deletable, string? forSource = null, int libraryScopeIndex = 0, bool forDoubleTap = false)
     {
         var all = actions.Values.Concat(customActions.Select(c => c.ToDef())).ToList();
         if (deletable && libraryScopeIndex == 1) all.RemoveAll(a => a.Category == "Custom actions");
@@ -888,7 +945,7 @@ public sealed class MainForm : Form
         if (forSource != null)
         {
             // A layer switch needs a diverted button that has a press and a release: not the wheel, not left/right click.
-            bool cannotShift = forSource is ScrollUp or ScrollDown or "Left click" or "Right click";
+            bool cannotShift = forDoubleTap || forSource is ScrollUp or ScrollDown or "Left click" or "Right click";
             if (editingShift || cannotShift) all.RemoveAll(a => a.Name == ShiftHold);
             if (editingShift)
                 all.Insert(0, new ActionDef(Inherit, "Layers", "Layer", "Do whatever this button does on the base layer", null, null));
@@ -913,6 +970,9 @@ public sealed class MainForm : Form
 
     string GetDisplayedMapping(string source) =>
         editingShift && shiftBindings.TryGetValue(source, out var over) ? over : BaseBinding(source);
+
+    string GetDisplayedDoubleTapMapping(string source) =>
+        editingShift && shiftDoubleTapBindings.TryGetValue(source, out var over) ? over : BaseDoubleTapBinding(source);
 
     bool IsInheritedInShift(string source) => editingShift && !shiftBindings.ContainsKey(source);
 
@@ -953,23 +1013,76 @@ public sealed class MainForm : Form
         // Always process release, even if interception was disabled meanwhile.
         if (!pressed)
         {
+            if (buttonPresses.Remove(source, out var gesture))
+            {
+                if (gesture.IsDoubleTap)
+                    ExecuteAction(source, gesture.ActionName, allowHold: false);
+                else
+                {
+                    if (gesture.IsImmediate) ReleaseSource(source);
+                    SchedulePendingTap(source, gesture.ActionName, gesture.DoubleTapActionName!, gesture.IsImmediate);
+                }
+                return;
+            }
             ReleaseSource(source);
             return;
         }
 
-        if (!running || toggling || activeMouseTargets.ContainsKey(source) || shiftHolders.Contains(source)) return;
+        if (!running || toggling || activeMouseTargets.ContainsKey(source) || shiftHolders.Contains(source) || buttonPresses.ContainsKey(source)) return;
+
+        if (pendingTaps.TryGetValue(source, out var pending))
+        {
+            pendingTaps.Remove(source);
+            pending.Timer.Stop();
+            pending.Timer.Dispose();
+            buttonPresses[source] = new ButtonPress(pending.DoubleTapActionName!, null, true, false);
+            return;
+        }
 
         // Resolved once, at press time, so the release below always undoes what this press did even if the
         // layer changed while the button was held.
         string actionName = ResolveBinding(source);
+        string doubleTapAction = ResolveDoubleTapBinding(source);
         if (actionName == ShiftHold)
         {
             if (shiftHolders.Count == 0) SetStatus("Shift layer active.");
             shiftHolders.Add(source);
+            if (doubleTapAction != "Unassigned")
+                buttonPresses[source] = new ButtonPress(actionName, doubleTapAction, false, true);
+            return;
+        }
+
+        if (doubleTapAction != "Unassigned")
+        {
+            bool immediate = IsHoldAction(actionName);
+            if (immediate) ExecuteAction(source, actionName, allowHold: true);
+            buttonPresses[source] = new ButtonPress(actionName, doubleTapAction, false, immediate);
             return;
         }
 
         ExecuteAction(source, actionName, allowHold: true);
+    }
+
+    bool IsHoldAction(string actionName)
+    {
+        var def = GetActionMap().GetValueOrDefault(actionName);
+        return def?.CustomType == 0 || actionName is "Left button (hold)" or "Right button (hold)" or "Middle button (hold)";
+    }
+
+    void SchedulePendingTap(string source, string actionName, string doubleTapAction, bool singleActionAlreadyExecuted)
+    {
+        var timer = new System.Windows.Forms.Timer { Interval = DoubleTapWindowMs };
+        var pending = new PendingTap(actionName, doubleTapAction, singleActionAlreadyExecuted, timer);
+        timer.Tick += (_, _) =>
+        {
+            if (!pendingTaps.TryGetValue(source, out var current) || !ReferenceEquals(current, pending)) return;
+            pendingTaps.Remove(source);
+            timer.Stop();
+            timer.Dispose();
+            if (!singleActionAlreadyExecuted) ExecuteAction(source, actionName, allowHold: false);
+        };
+        pendingTaps[source] = pending;
+        timer.Start();
     }
 
     // Runs one action. allowHold is false for sources with no release event (wheel notches), where a
@@ -1012,9 +1125,8 @@ public sealed class MainForm : Form
         }
 
         string? target = null;
-        bool click = false;
 
-        // Custom actions: type 0 = hold, type 1 = click.
+        // Type 0 holds; type 1 clicks when the source has no release event.
         if (def.CustomType == 0)
         {
             target = def.Target;
@@ -1022,18 +1134,17 @@ public sealed class MainForm : Form
         else if (def.CustomType == 1)
         {
             target = def.Target;
-            click = true;
         }
         else
         {
             // Built-in mouse actions.
             switch (actionName)
             {
-                case "Left click": target = "Left mouse button"; click = true; break;
-                case "Right click": target = "Right mouse button"; click = true; break;
-                case "Middle button": target = "Middle mouse button"; click = true; break;
-                case "Forward": target = "Forward mouse button"; click = true; break;
-                case "Back": target = "Back mouse button"; click = true; break;
+                case "Left click": target = "Left mouse button"; break;
+                case "Right click": target = "Right mouse button"; break;
+                case "Middle button": target = "Middle mouse button"; break;
+                case "Forward": target = "Forward mouse button"; break;
+                case "Back": target = "Back mouse button"; break;
                 case "Left button (hold)": target = "Left mouse button"; break;
                 case "Right button (hold)": target = "Right mouse button"; break;
                 case "Middle button (hold)": target = "Middle mouse button"; break;
@@ -1042,7 +1153,7 @@ public sealed class MainForm : Form
 
         if (string.IsNullOrWhiteSpace(target)) return;
 
-        if (click || !allowHold)
+        if (!allowHold)
         {
             SendMouseTarget(target, true);
             SendMouseTarget(target, false);
@@ -1155,6 +1266,13 @@ public sealed class MainForm : Form
         activeMouseTargets.Clear();
         heldTargetCounts.Clear();
         shiftHolders.Clear();
+        buttonPresses.Clear();
+        foreach (var pending in pendingTaps.Values)
+        {
+            pending.Timer.Stop();
+            pending.Timer.Dispose();
+        }
+        pendingTaps.Clear();
         wheelAccum = 0; wheelInject = 0;
         foreach (var target in targets) SendMouseTarget(target, false);
     }
@@ -1245,6 +1363,12 @@ public sealed class MainForm : Form
     string BaseBinding(string source) =>
         bindings.TryGetValue(source, out var v) ? v : DefaultMappings.GetValueOrDefault(source, "Unassigned");
 
+    string BaseDoubleTapBinding(string source) =>
+        doubleTapBindings.TryGetValue(source, out var v) ? v : "Unassigned";
+
+    string ResolveDoubleTapBinding(string source) =>
+        shiftHolders.Count > 0 && shiftDoubleTapBindings.TryGetValue(source, out var over) ? over : BaseDoubleTapBinding(source);
+
     Dictionary<string, ActionDef> GetActionMap()
     {
         var map = new Dictionary<string, ActionDef>(actions);
@@ -1260,6 +1384,10 @@ public sealed class MainForm : Form
             bindings.Remove(key);
         foreach (var key in shiftBindings.Where(p => !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
             shiftBindings.Remove(key);
+        foreach (var key in doubleTapBindings.Where(p => !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
+            doubleTapBindings.Remove(key);
+        foreach (var key in shiftDoubleTapBindings.Where(p => !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
+            shiftDoubleTapBindings.Remove(key);
     }
 
     void BuildActionCatalog()
@@ -1274,7 +1402,7 @@ public sealed class MainForm : Form
         Add("Paste", "Recommended", "Keyboard shortcut", "Ctrl + V");
         Add("Redo", "Recommended", "Keyboard shortcut", "Ctrl + Y");
         // Mouse
-        Add("Left click", "Mouse", "Mouse button", "Left mouse button click");
+        Add("Left click", "Mouse", "Mouse button", "Left click; hold the source to drag");
         Add("Right click", "Mouse", "Mouse button", "Right mouse button click");
         Add("Middle button", "Mouse", "Mouse button", "Middle click");
         Add("Left button (hold)", "Mouse", "Mouse button", "Holds the left button while pressed");
@@ -1303,7 +1431,14 @@ public sealed class MainForm : Form
         try
         {
             System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(configPath)!);
-            System.IO.File.WriteAllText(configPath, JsonSerializer.Serialize(new Config { Bindings = bindings, ShiftBindings = shiftBindings, CustomActions = customActions }, new JsonSerializerOptions { WriteIndented = true }));
+            System.IO.File.WriteAllText(configPath, JsonSerializer.Serialize(new Config
+            {
+                Bindings = bindings,
+                ShiftBindings = shiftBindings,
+                DoubleTapBindings = doubleTapBindings,
+                ShiftDoubleTapBindings = shiftDoubleTapBindings,
+                CustomActions = customActions
+            }, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch { }
     }
@@ -1316,11 +1451,16 @@ public sealed class MainForm : Form
             var c = JsonSerializer.Deserialize<Config>(System.IO.File.ReadAllText(configPath));
             if (c?.Bindings != null) foreach (var x in c.Bindings) bindings[x.Key] = x.Value;
             if (c?.ShiftBindings != null) foreach (var x in c.ShiftBindings) shiftBindings[x.Key] = x.Value;
+            if (c?.DoubleTapBindings != null) foreach (var x in c.DoubleTapBindings) doubleTapBindings[x.Key] = x.Value;
+            if (c?.ShiftDoubleTapBindings != null) foreach (var x in c.ShiftDoubleTapBindings) shiftDoubleTapBindings[x.Key] = x.Value;
             if (c?.CustomActions != null) customActions.AddRange(c.CustomActions);
         }
         catch { }
     }
 }
+
+sealed record ButtonPress(string ActionName, string? DoubleTapActionName, bool IsDoubleTap, bool IsImmediate);
+sealed record PendingTap(string ActionName, string DoubleTapActionName, bool SingleActionAlreadyExecuted, System.Windows.Forms.Timer Timer);
 
 public record ActionDef(string Name, string Category, string Kind, string Detail, int? CustomType, string? Target);
 
@@ -1337,5 +1477,7 @@ public sealed class Config
 {
     public Dictionary<string, string> Bindings { get; set; } = new();
     public Dictionary<string, string> ShiftBindings { get; set; } = new();   // absent in older configs: loads empty
+    public Dictionary<string, string> DoubleTapBindings { get; set; } = new();
+    public Dictionary<string, string> ShiftDoubleTapBindings { get; set; } = new();
     public List<CustomAction> CustomActions { get; set; } = new();
 }
