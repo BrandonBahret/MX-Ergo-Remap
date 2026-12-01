@@ -512,6 +512,94 @@ internal sealed class Segmented : Surface
     }
 }
 
+internal sealed class RangeSlider : Surface
+{
+    int value = 50;
+    bool dragging;
+
+    public event EventHandler? ValueChanged;
+
+    public int Value
+    {
+        get => value;
+        set
+        {
+            int next = UI.Clamp(value, 0, 100);
+            if (next == this.value) return;
+            this.value = next;
+            Invalidate();
+            ValueChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    public RangeSlider()
+    {
+        Height = UI.Px(32);
+        Cursor = Cursors.Hand;
+        TabStop = true;
+    }
+
+    protected override bool IsInputKey(Keys keyData) => keyData == Keys.Left || keyData == Keys.Right || base.IsInputKey(keyData);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Left) { Value--; e.Handled = true; }
+        else if (e.KeyCode == Keys.Right) { Value++; e.Handled = true; }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) return;
+        dragging = true;
+        Focus();
+        SetValueFromX(e.X);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragging) SetValueFromX(e.X);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left) dragging = false;
+    }
+
+    void SetValueFromX(int x)
+    {
+        int inset = UI.Px(8);
+        Value = (int)Math.Round(UI.Clamp((x - inset) / (float)Math.Max(1, Width - 2 * inset), 0f, 1f) * 100);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        Smooth(g);
+        g.Clear(Backdrop);
+
+        float inset = UI.F(8), cy = Height / 2f, radius = UI.F(7);
+        float x = inset + (Width - 2 * inset) * value / 100f;
+        using (var track = new Pen(UI.BorderStrong, UI.F(4)))
+        {
+            track.StartCap = track.EndCap = LineCap.Round;
+            g.DrawLine(track, inset, cy, Width - inset, cy);
+        }
+        using (var track = new Pen(UI.Accent, UI.F(4)))
+        {
+            track.StartCap = track.EndCap = LineCap.Round;
+            g.DrawLine(track, inset, cy, x, cy);
+        }
+        using (var fill = new SolidBrush(Backdrop)) g.FillEllipse(fill, x - radius, cy - radius, radius * 2, radius * 2);
+        using (var fill = new SolidBrush(UI.Accent)) g.FillEllipse(fill, x - radius, cy - radius, radius * 2, radius * 2);
+        using (var inner = new SolidBrush(Backdrop)) g.FillEllipse(inner, x - UI.F(3), cy - UI.F(3), UI.F(6), UI.F(6));
+        DrawFocus(g, new RectangleF(0, 0, Width - 1, Height - 1), UI.F(6));
+    }
+}
+
 // ───────────────────────────── list ─────────────────────────────
 
 internal enum RowKind { Header, Item }

@@ -40,9 +40,17 @@ public sealed class MainForm : Form
     bool editingShift;                       // which layer the Buttons screen is editing
     int wheelAccum, wheelInject;             // partial-notch accumulators (see HandleWheel)
     bool wheelSyncRunning, wheelSyncAgain;
+    int pointerSpeedPercent = 50;
+    int? configuredPointerSpeed;
+    bool invertScroll, smoothScrolling;
+    bool suppressPointerSpeedChange;
+    bool pointerSpeedApplying, pointerSpeedApplyAgain;
     HidppDevice? hidpp;
     readonly NotifyIcon trayIcon = new();
     readonly WheelRedirector wheelRedirector = new();
+    readonly Queue<int> smoothScrollSteps = new();
+    readonly System.Windows.Forms.Timer smoothScrollTimer = new() { Interval = 8 };
+    readonly System.Windows.Forms.Timer pointerSpeedTimer = new() { Interval = 160 };
 
     static readonly Dictionary<string, string> DefaultMappings = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -74,8 +82,8 @@ public sealed class MainForm : Form
     ConnectionBadge badge = null!;
     ToggleSwitch remapSwitch = null!;
     FooterBar footer = null!;
-    NavItem navButtons = null!, navActions = null!, navSettings = null!;
-    Control buttonsScreen = null!, actionsScreen = null!, settingsScreen = null!;
+    NavItem navButtons = null!, navPointScroll = null!, navActions = null!, navSettings = null!;
+    Control buttonsScreen = null!, pointScrollScreen = null!, actionsScreen = null!, settingsScreen = null!;
     MouseView mouseView = null!;
     BufferedTable buttonsGrid = null!;
     Sheet sheet = null!;
@@ -89,6 +97,10 @@ public sealed class MainForm : Form
     TextField nameField = null!, shortcutField = null!;
     Segmented typeSeg = null!, targetSeg = null!, layerSeg = null!;
     Segmented libraryScope = null!;
+    Segmented scrollDirection = null!;
+    RangeSlider pointerSpeedSlider = null!;
+    TextLabel pointerSpeedValue = null!;
+    ToggleSwitch smoothScrollToggle = null!;
     TextLabel layerHint = null!;
     TextLabel targetLabel = null!, note = null!;
     TextLabel libraryCount = null!;
@@ -109,7 +121,15 @@ public sealed class MainForm : Form
         Icon = AppIcon.Create();
 
         BuildActionCatalog(); LoadConfig(); PruneBindings();
+        if (configuredPointerSpeed.HasValue) pointerSpeedPercent = configuredPointerSpeed.Value;
         BuildShell();
+        smoothScrollTimer.Tick += (_, _) =>
+        {
+            if (smoothScrollSteps.Count == 0) { smoothScrollTimer.Stop(); return; }
+            SendMouseWheel(smoothScrollSteps.Dequeue());
+            if (smoothScrollSteps.Count == 0) smoothScrollTimer.Stop();
+        };
+        pointerSpeedTimer.Tick += (_, _) => ApplyPointerSpeed();
         ShowScreen("Buttons");
         SetStatus("Looking for your MX Ergo…");
         Application.AddMessageFilter(wheelRedirector);
@@ -131,8 +151,19 @@ public sealed class MainForm : Form
                 else
                 {
                     SetStatus(running ? "Connected. Custom button actions are on." : "Connected. Custom buttons are off, so the mouse behaves natively.");
+                    if (configuredPointerSpeed.HasValue) ApplyPointerSpeed();
+                    else UpdatePointerSpeedDisplay(PointerSpeedPercentFromRaw(hidpp?.PointerSpeedRaw ?? 256));
                     SyncWheelDiversion(false);
                 }
+            }));
+        };
+        hidpp.PointerSpeedChanged += raw =>
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            BeginInvoke(new Action(() =>
+            {
+                if (!configuredPointerSpeed.HasValue)
+                    UpdatePointerSpeedDisplay(PointerSpeedPercentFromRaw(raw));
             }));
         };
         hidpp.DiagnosticChanged += message =>
@@ -182,6 +213,10 @@ public sealed class MainForm : Form
                 Application.RemoveMessageFilter(wheelRedirector);
                 trayIcon.Visible = false;
                 ReleaseAllHeldTargets();
+                FlushSmoothScroll();
+                smoothScrollTimer.Dispose();
+                pointerSpeedTimer.Stop();
+                pointerSpeedTimer.Dispose();
                 hidpp?.Dispose();
                 SaveConfig();
             }
@@ -190,7 +225,6 @@ public sealed class MainForm : Form
 
     // ── window chrome ────────────────────────────────────────────────────────────────────────
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
-
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
@@ -325,21 +359,26 @@ public sealed class MainForm : Form
             Padding = new Padding(UI.Px(16), UI.Px(20), UI.Px(12), 0), Margin = Padding.Empty, BackColor = UI.Bg
         };
         navButtons = new NavItem("Buttons", Glyph.Mouse) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
+        navPointScroll = new NavItem("Point and scroll", Glyph.Mouse) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
         navActions = new NavItem("Actions", Glyph.Bolt) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
         navSettings = new NavItem("Settings", Glyph.Settings) { Width = UI.Px(184), Margin = Padding.Empty };
         navButtons.Click += (_, _) => ShowScreen("Buttons");
+        navPointScroll.Click += (_, _) => ShowScreen("Point and scroll");
         navActions.Click += (_, _) => ShowScreen("Actions");
         navSettings.Click += (_, _) => ShowScreen("Settings");
         side.Controls.Add(navButtons);
+        side.Controls.Add(navPointScroll);
         side.Controls.Add(navActions);
         side.Controls.Add(navSettings);
 
         buttonsScreen = BuildButtonsScreen();
+        pointScrollScreen = BuildPointScrollScreen();
         actionsScreen = BuildActionsScreen();
         settingsScreen = BuildSettingsScreen();
 
         var host = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = UI.Bg };
         host.Controls.Add(buttonsScreen);
+        host.Controls.Add(pointScrollScreen);
         host.Controls.Add(actionsScreen);
         host.Controls.Add(settingsScreen);
         body.Controls.Add(side, 0, 0);
@@ -351,9 +390,11 @@ public sealed class MainForm : Form
     {
         currentScreen = screen;
         navButtons.Selected = screen == "Buttons";
+        navPointScroll.Selected = screen == "Point and scroll";
         navActions.Selected = screen == "Actions";
         navSettings.Selected = screen == "Settings";
         buttonsScreen.Visible = screen == "Buttons";
+        pointScrollScreen.Visible = screen == "Point and scroll";
         actionsScreen.Visible = screen == "Actions";
         settingsScreen.Visible = screen == "Settings";
         if (screen == "Actions") RefreshLibrary();
@@ -483,6 +524,166 @@ public sealed class MainForm : Form
         grid.Controls.Add(heading, 0, 0);
         grid.Controls.Add(card, 0, 1);
         return grid;
+    }
+
+    Control BuildPointScrollScreen()
+    {
+        var grid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(92)));
+        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var heading = new Heading
+        {
+            Title = "Point and scroll",
+            Subtitle = "Adjust pointer speed and scrolling behavior.",
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty
+        };
+
+        var cards = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2 };
+        cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+
+        var pointerCard = new Card
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(UI.Px(32), 0, UI.Px(12), UI.Px(32)),
+            Padding = new Padding(UI.Px(24))
+        };
+        var pointerContent = Column(UI.Surface);
+        AddRow(pointerContent, new TextLabel("Pointer speed", 12f, true), 36);
+        pointerSpeedValue = new TextLabel($"{pointerSpeedPercent}%", 10f, true, UI.Accent);
+        AddRow(pointerContent, pointerSpeedValue, 24, null, false);
+        pointerSpeedSlider = new RangeSlider { Value = pointerSpeedPercent };
+        pointerSpeedSlider.ValueChanged += (_, _) =>
+        {
+            if (!suppressPointerSpeedChange) ChangePointerSpeed(pointerSpeedSlider.Value);
+        };
+        AddRow(pointerContent, pointerSpeedSlider, 36);
+        var pointerNote = new TextLabel("Adjusted on the MX Ergo itself; the Windows pointer-speed setting is unchanged.", 9.5f, false, UI.TextDim)
+        {
+            AutoFit = false,
+            Wrap = true,
+            Dock = DockStyle.Fill
+        };
+        AddRow(pointerContent, pointerNote, 54);
+        pointerCard.Controls.Add(pointerContent);
+
+        var scrollCard = new Card
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(UI.Px(12), 0, UI.Px(32), UI.Px(32)),
+            Padding = new Padding(UI.Px(24))
+        };
+        var scrollContent = Column(UI.Surface);
+        AddRow(scrollContent, new TextLabel("Scroll wheel", 12f, true), 36);
+        AddRow(scrollContent, new TextLabel("Scroll direction", 9.5f, true, UI.TextDim), 30);
+        scrollDirection = new Segmented { Items = new[] { "Standard", "Inverted" }, SelectedIndex = invertScroll ? 1 : 0, Dock = DockStyle.Fill };
+        scrollDirection.SelectedIndexChanged += (_, _) =>
+        {
+            invertScroll = scrollDirection.SelectedIndex == 1;
+            SaveConfig();
+            SyncWheelDiversion(true);
+        };
+        AddRow(scrollContent, scrollDirection, 44, new Padding(0, 0, 0, UI.Px(14)));
+        smoothScrollToggle = new ToggleSwitch("Smooth scrolling") { Checked = smoothScrolling };
+        smoothScrollToggle.UserToggled += enabled =>
+        {
+            smoothScrolling = enabled;
+            smoothScrollToggle.Checked = enabled;
+            if (!enabled) FlushSmoothScroll();
+            SaveConfig();
+            SyncWheelDiversion(true);
+        };
+        AddRow(scrollContent, smoothScrollToggle, 38);
+        var smoothNote = new TextLabel("Web pages glide across your screen smoothly as you scroll.", 9.5f, false, UI.TextDim)
+        {
+            AutoFit = false,
+            Wrap = true,
+            Dock = DockStyle.Fill
+        };
+        AddRow(scrollContent, smoothNote, 54);
+        scrollCard.Controls.Add(scrollContent);
+
+        cards.Controls.Add(pointerCard, 0, 0);
+        cards.Controls.Add(scrollCard, 1, 0);
+        grid.Controls.Add(heading, 0, 0);
+        grid.Controls.Add(cards, 0, 1);
+        return grid;
+    }
+
+    void ChangePointerSpeed(int percent)
+    {
+        pointerSpeedPercent = percent;
+        configuredPointerSpeed = percent;
+        pointerSpeedValue.Text = $"{percent}%";
+        pointerSpeedTimer.Stop();
+        pointerSpeedTimer.Start();
+    }
+
+    async void ApplyPointerSpeed()
+    {
+        pointerSpeedTimer.Stop();
+        if (pointerSpeedApplying)
+        {
+            pointerSpeedApplyAgain = true;
+            return;
+        }
+
+        pointerSpeedApplying = true;
+        try
+        {
+            do
+            {
+                pointerSpeedApplyAgain = false;
+                SaveConfig();
+                var device = hidpp;
+                if (device == null || !device.Connected) return;
+                if (!device.PointerSpeedSupported)
+                {
+                    if (configuredPointerSpeed == pointerSpeedPercent)
+                        SetStatus("This device does not expose pointer-speed scaling.");
+                    return;
+                }
+
+                int requestedPercent = pointerSpeedPercent;
+                bool applied = await device.SetPointerSpeedAsync(PointerSpeedRawFromPercent(requestedPercent));
+                if (!applied && requestedPercent == pointerSpeedPercent)
+                    SetStatus("The MX Ergo did not acknowledge the pointer-speed change.");
+            } while (pointerSpeedApplyAgain);
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Could not set MX Ergo pointer speed: {ex.Message}");
+        }
+        finally { pointerSpeedApplying = false; }
+    }
+
+    void UpdatePointerSpeedDisplay(int percent)
+    {
+        pointerSpeedPercent = UI.Clamp(percent, 0, 100);
+        suppressPointerSpeedChange = true;
+        pointerSpeedSlider.Value = pointerSpeedPercent;
+        suppressPointerSpeedChange = false;
+        pointerSpeedValue.Text = $"{pointerSpeedPercent}%";
+    }
+
+    static int PointerSpeedRawFromPercent(int percent)
+    {
+        double scale = percent <= 50
+            ? 256 * Math.Pow(8, (percent - 50) / 50d)
+            : 256 * Math.Pow(3, (percent - 50) / 50d);
+        return UI.Clamp((int)Math.Round(scale), 32, 768);
+    }
+
+    static int PointerSpeedPercentFromRaw(int raw)
+    {
+        raw = UI.Clamp(raw, 32, 768);
+        double percent = raw <= 256
+            ? 50 + 50 * Math.Log(raw / 256d, 8)
+            : 50 + 50 * Math.Log(raw / 256d, 3);
+        return UI.Clamp((int)Math.Round(percent), 0, 100);
     }
 
     string SheetTitle(string source) => editingShift ? source + " · Shift layer" : source;
@@ -1116,8 +1317,8 @@ public sealed class MainForm : Form
             // and these actions are what make them scroll sideways again.
             switch (actionName)
             {
-                case ScrollUp: SendMouseWheel(120); break;
-                case ScrollDown: SendMouseWheel(-120); break;
+                case ScrollUp: SendVerticalScroll(120); break;
+                case ScrollDown: SendVerticalScroll(-120); break;
                 case ScrollLeft: SendMouseHWheel(-120); break;
                 case ScrollRight: SendMouseHWheel(120); break;
             }
@@ -1177,6 +1378,7 @@ public sealed class MainForm : Form
     void HandleWheel(int delta)
     {
         if (delta == 0) return;
+        if (invertScroll) delta = -delta;
         int mult = Math.Max(1, hidpp?.WheelMultiplier ?? 1);
         int dir = Math.Sign(delta);
         string source = dir > 0 ? ScrollUp : ScrollDown;
@@ -1190,7 +1392,7 @@ public sealed class MainForm : Form
             wheelInject += Math.Abs(delta) * 120 * (action == ScrollUp ? 1 : -1);
             int send = wheelInject / mult;
             wheelInject -= send * mult;
-            if (send != 0) SendMouseWheel(send);
+            if (send != 0) SendVerticalScroll(send);
             return;
         }
 
@@ -1211,6 +1413,7 @@ public sealed class MainForm : Form
     // button is set to switch to it.
     bool WheelNeeded()
     {
+        if (invertScroll || smoothScrolling) return true;
         bool shiftReachable = DivertedButtons.Any(b => BaseBinding(b) == ShiftHold);
         foreach (var source in new[] { ScrollUp, ScrollDown })
         {
@@ -1218,6 +1421,31 @@ public sealed class MainForm : Form
             if (shiftReachable && shiftBindings.TryGetValue(source, out var over) && over != source) return true;
         }
         return false;
+    }
+
+    void SendVerticalScroll(int amount)
+    {
+        if (amount == 0) return;
+        if (!smoothScrolling)
+        {
+            SendMouseWheel(amount);
+            return;
+        }
+
+        int steps = Math.Min(4, Math.Abs(amount));
+        int part = amount / steps, remainder = amount % steps;
+        for (int i = 0; i < steps; i++)
+            smoothScrollSteps.Enqueue(part + (i < Math.Abs(remainder) ? Math.Sign(remainder) : 0));
+        smoothScrollTimer.Start();
+    }
+
+    void FlushSmoothScroll()
+    {
+        if (smoothScrollSteps.Count == 0) return;
+        int remaining = 0;
+        while (smoothScrollSteps.Count > 0) remaining += smoothScrollSteps.Dequeue();
+        smoothScrollTimer.Stop();
+        if (remaining != 0) SendMouseWheel(remaining);
     }
 
     // Brings the device in line with WheelNeeded(). Calls made while one is in flight are coalesced into a re-run.
@@ -1232,7 +1460,7 @@ public sealed class MainForm : Form
                 wheelSyncAgain = false;
                 var dev = hidpp;
                 if (dev == null) break;
-                bool need = running && WheelNeeded();
+                bool need = (running && WheelNeeded()) || invertScroll || smoothScrolling;
                 bool ok = await dev.SetWheelDiversionAsync(need);
                 if (need && warn && badge.State == BadgeState.Connected)
                 {
@@ -1437,7 +1665,10 @@ public sealed class MainForm : Form
                 ShiftBindings = shiftBindings,
                 DoubleTapBindings = doubleTapBindings,
                 ShiftDoubleTapBindings = shiftDoubleTapBindings,
-                CustomActions = customActions
+                CustomActions = customActions,
+                PointerSpeedPercent = configuredPointerSpeed,
+                InvertScroll = invertScroll,
+                SmoothScrolling = smoothScrolling
             }, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch { }
@@ -1454,6 +1685,9 @@ public sealed class MainForm : Form
             if (c?.DoubleTapBindings != null) foreach (var x in c.DoubleTapBindings) doubleTapBindings[x.Key] = x.Value;
             if (c?.ShiftDoubleTapBindings != null) foreach (var x in c.ShiftDoubleTapBindings) shiftDoubleTapBindings[x.Key] = x.Value;
             if (c?.CustomActions != null) customActions.AddRange(c.CustomActions);
+            if (c?.PointerSpeedPercent is >= 0 and <= 100) configuredPointerSpeed = c.PointerSpeedPercent;
+            invertScroll = c?.InvertScroll ?? false;
+            smoothScrolling = c?.SmoothScrolling ?? false;
         }
         catch { }
     }
@@ -1480,4 +1714,7 @@ public sealed class Config
     public Dictionary<string, string> DoubleTapBindings { get; set; } = new();
     public Dictionary<string, string> ShiftDoubleTapBindings { get; set; } = new();
     public List<CustomAction> CustomActions { get; set; } = new();
+    public int? PointerSpeedPercent { get; set; }
+    public bool? InvertScroll { get; set; }
+    public bool? SmoothScrolling { get; set; }
 }

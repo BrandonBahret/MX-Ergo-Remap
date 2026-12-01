@@ -19,11 +19,13 @@ namespace ErgoControl;
 public sealed class HidppDevice : IDisposable
 {
     const ushort VendorId = 0x046D, ProductId = 0xC52B;
-    const ushort VendorUsagePage = 0xFF00, LongReportUsage = 0x0002;
+    const ushort VendorUsagePage = 0xFF00, ShortReportUsage = 0x0001, LongReportUsage = 0x0002;
     const ushort ReprogrammableControlsV4 = 0x1B04, ChangeHostFeature = 0x1814;
     const byte SetCidReportingFunction = 0x31; // function 0x30, software ID 1
     const ushort WheelFeature = 0x2130;        // low-res wheel; this is what the MX Ergo exposes (0x2120/0x2121 are absent)
     const byte SetWheelModeFunction = 0x11;    // function 1 (set mode: 1 = HID++ events, 0 = native), software ID 1
+    const ushort PointerSpeedFeature = 0x2205; // device-side pointer-motion scaling
+    const byte SetPointerSpeedFunction = 0x11;  // function 1, software ID 1
     // The event carries one signed byte per notch (+1 / -1). HID convention says positive = scroll up, but that has
     // NOT been verified on this unit. If scroll up/down feel swapped, change this to -1.
     const int WheelUpSign = 1;
@@ -53,7 +55,11 @@ public sealed class HidppDevice : IDisposable
     CancellationTokenSource? cancellation;
     Task? worker;
     FileStream? stream;
+    // Pointer-speed requests use the receiver's short-report collection; replies arrive on the long-report stream.
+    FileStream? pointerSpeedStream;
     byte controlsIndex, hostIndex;
+    byte pointerSpeedIndex;
+    volatile int pointerSpeedRaw = 0x0100;
     volatile bool connected;
     volatile bool disposed;
     volatile bool interceptDesired = true;
@@ -63,7 +69,7 @@ public sealed class HidppDevice : IDisposable
     HashSet<ushort> pressed = new();
 
     readonly object ackLock = new();
-    TaskCompletionSource<bool>? pendingAck;      // completed by the reader loop
+    TaskCompletionSource<byte[]?>? pendingAck;   // completed by the reader loop
     byte pendingFeature, pendingFunction;        // which response completes pendingAck
 
     // Wheel (feature 0x2130). Optional: wheelIndex stays 0 if the device doesn't expose it.
@@ -77,6 +83,7 @@ public sealed class HidppDevice : IDisposable
     public event Action<string, bool>? ButtonChanged;
     public event Action<bool>? ConnectionChanged;
     public event Action<int, int>? HostChanged;
+    public event Action<int>? PointerSpeedChanged;
     /// <summary>Signed wheel movement in notches; positive = scroll up. Only raised while diverted.</summary>
     public event Action<int>? WheelMoved;
     public event Action<string>? DiagnosticChanged;
@@ -90,6 +97,14 @@ public sealed class HidppDevice : IDisposable
 
     /// <summary>Wheel units per notch. Always 1 for this device (no hi-res reporting).</summary>
     public int WheelMultiplier => wheelMultiplier;
+
+    public bool Connected => connected;
+
+    /// <summary>True when connected and the device exposes pointer-motion scaling.</summary>
+    public bool PointerSpeedSupported => connected && pointerSpeedIndex != 0;
+
+    /// <summary>Device-side pointer scale in 8.8 fixed point; 256 is 1x.</summary>
+    public int PointerSpeedRaw => pointerSpeedRaw;
 
     void SetStage(string message)
     {
@@ -168,15 +183,18 @@ public sealed class HidppDevice : IDisposable
     // Sends one HID++ request and waits for the reader loop to see its response (same feature index and
     // function byte) or a HID++ 2.0 error for that feature.
     async Task<bool> SendAndAwaitAckAsync(FileStream io, byte[] report)
+        => await SendAndAwaitResponseAsync(io, report) != null;
+
+    async Task<byte[]?> SendAndAwaitResponseAsync(FileStream io, byte[] report)
     {
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tcs = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (ackLock) { pendingAck = tcs; pendingFeature = report[2]; pendingFunction = report[3]; }
         try
         {
             await io.WriteAsync(report.AsMemory(0, report.Length));
             await io.FlushAsync();
             var done = await Task.WhenAny(tcs.Task, Task.Delay(AckTimeoutMs));
-            return done == tcs.Task && tcs.Task.Result;
+            return done == tcs.Task ? tcs.Task.Result : null;
         }
         finally { lock (ackLock) { if (ReferenceEquals(pendingAck, tcs)) pendingAck = null; } }
     }
@@ -190,11 +208,13 @@ public sealed class HidppDevice : IDisposable
             if (tcs == null) return false;
             if (read >= 6 && r[2] == pendingFeature && r[3] == pendingFunction)
             {
-                pendingAck = null; tcs.TrySetResult(true); return true;
+                var response = new byte[read];
+                Array.Copy(r, response, read);
+                pendingAck = null; tcs.TrySetResult(response); return true;
             }
             if (read >= 6 && r[2] == 0xFF && r[3] == pendingFeature) // HID++ 2.0 error response
             {
-                pendingAck = null; tcs.TrySetResult(false); return true;
+                pendingAck = null; tcs.TrySetResult(null); return true;
             }
             return false;
         }
@@ -202,7 +222,7 @@ public sealed class HidppDevice : IDisposable
 
     void FailPendingAck()
     {
-        lock (ackLock) { var t = pendingAck; pendingAck = null; t?.TrySetResult(false); }
+        lock (ackLock) { var t = pendingAck; pendingAck = null; t?.TrySetResult(null); }
     }
 
     byte[] BuildDivertReport(ushort cid, bool enable)
@@ -253,6 +273,52 @@ public sealed class HidppDevice : IDisposable
         finally { ioGate.Release(); }
     }
 
+    public async Task<bool> SetPointerSpeedAsync(int raw)
+    {
+        if (raw < 32 || raw > 768) return false;
+        var responseIo = stream;
+        var requestIo = pointerSpeedStream ?? responseIo;
+        if (!connected || responseIo == null || requestIo == null || pointerSpeedIndex == 0) return false;
+        bool useShortReport = pointerSpeedStream != null;
+        if (!await ioGate.WaitAsync(3000)) return false;
+        try
+        {
+            if (!connected || stream != responseIo) return false;
+            var report = useShortReport ? NewShortReport() : NewReport();
+            report[2] = pointerSpeedIndex; report[3] = SetPointerSpeedFunction;
+            report[4] = (byte)(raw >> 8); report[5] = (byte)raw;
+            bool acknowledged = await SendAndAwaitAckAsync(requestIo, report);
+            int? applied = null;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                applied = await ReadPointerSpeedRawAsync(requestIo, useShortReport);
+                if (applied == raw) break;
+                if (attempt < 2) await Task.Delay(120);
+            }
+
+            if (!acknowledged && applied != raw)
+            {
+                SetStage("The MX Ergo did not acknowledge the pointer-speed change.");
+                return false;
+            }
+
+            pointerSpeedRaw = applied ?? raw;
+            PointerSpeedChanged?.Invoke(pointerSpeedRaw);
+            return true;
+        }
+        finally { ioGate.Release(); }
+    }
+
+    async Task<int?> ReadPointerSpeedRawAsync(FileStream io, bool useShortReport)
+    {
+        var query = useShortReport ? NewShortReport() : NewReport();
+        query[2] = pointerSpeedIndex; query[3] = 0x01;
+        var response = await SendAndAwaitResponseAsync(io, query);
+        if (response == null || response.Length < 6) return null;
+        int raw = (response[4] << 8) | response[5];
+        return raw == 0 ? null : raw;
+    }
+
     // Best-effort, write-only. Used on shutdown and when initialization fails.
     void RestoreWheel(FileStream io)
     {
@@ -287,7 +353,7 @@ public sealed class HidppDevice : IDisposable
             try
             {
                 SetStage("Searching for Logitech receiver HID++ collection...");
-                var candidate = TryOpenReceiverCollection();
+                var candidate = TryOpenReceiverCollection(LongReportUsage);
                 if (candidate == null)
                 {
                     SetStage("Receiver HID++ collection not found or could not be opened (046D:C52B, usage FF00/0002).");
@@ -295,10 +361,12 @@ public sealed class HidppDevice : IDisposable
                     continue;
                 }
                 stream = candidate;
+                pointerSpeedStream = TryOpenReceiverCollection(ShortReportUsage);
                 SetStage("Receiver collection opened. Querying MX Ergo features...");
                 if (!await InitializeAsync(candidate, token))
                 {
                     candidate.Dispose(); stream = null;
+                    pointerSpeedStream?.Dispose(); pointerSpeedStream = null;
                     await Task.Delay(1800, token);
                     continue;
                 }
@@ -326,6 +394,8 @@ public sealed class HidppDevice : IDisposable
                 {
                     try { stream?.Dispose(); } catch { }
                     stream = null;
+                    try { pointerSpeedStream?.Dispose(); } catch { }
+                    pointerSpeedStream = null;
                 }
                 ConnectionChanged?.Invoke(false);
             }
@@ -367,6 +437,7 @@ public sealed class HidppDevice : IDisposable
         if (hostReply != null && hostReply[0] == 0x11 && hostReply[2] == hostIndex)
             HostChanged?.Invoke(hostReply[4], hostReply[5]);
 
+        await InitializePointerSpeedAsync(io, pointerSpeedStream, token);
         await InitializeWheelAsync(io, token);
 
         // Configure all six controls. Acknowledgements are read here because the event reader
@@ -389,6 +460,36 @@ public sealed class HidppDevice : IDisposable
             }
         }
         return true;
+    }
+
+    // Optional: pointer speed is a device-side 8.8 fixed-point multiplier (0x0100 = 1x).
+    // A missing feature must not prevent button remapping or wheel controls from connecting.
+    async Task InitializePointerSpeedAsync(FileStream io, FileStream? pointerIo, CancellationToken token)
+    {
+        pointerSpeedIndex = 0;
+        var requestIo = pointerIo ?? io;
+        bool useShortReport = pointerIo != null;
+        var find = useShortReport ? NewShortReport() : NewReport();
+        find[2] = 0x00; find[3] = 0x01;
+        find[4] = (byte)(PointerSpeedFeature >> 8); find[5] = (byte)(PointerSpeedFeature & 0xFF);
+        await WriteReportAsync(requestIo, find, token);
+        var found = await ReadMatchingAsync(io, token, 1200,
+            r => r[0] == 0x11 && ((r[2] == 0x00 && r[3] == 0x01) || (r[2] == 0xFF && r[3] == 0x00)));
+        if (found == null || found[2] == 0xFF || found[4] == 0) return;
+
+        byte index = found[4];
+        var query = useShortReport ? NewShortReport() : NewReport();
+        query[2] = index; query[3] = 0x01;
+        await WriteReportAsync(requestIo, query, token);
+        var reply = await ReadMatchingAsync(io, token, 1200,
+            r => r[0] == 0x11 && ((r[2] == index && r[3] == 0x01) || (r[2] == 0xFF && r[3] == index)));
+        if (reply == null || reply[2] == 0xFF) return;
+
+        int raw = (reply[4] << 8) | reply[5];
+        if (raw == 0) return;
+        pointerSpeedIndex = index;
+        pointerSpeedRaw = raw;
+        PointerSpeedChanged?.Invoke(raw);
     }
 
     // Optional step: a device without feature 0x2130 simply can't have its wheel rebound.
@@ -538,9 +639,10 @@ public sealed class HidppDevice : IDisposable
 
     static string Hex(byte[]? data) => data == null ? "<timeout/no report>" : Convert.ToHexString(data);
 
+    static byte[] NewShortReport() => new byte[7] { 0x10, 0x01, 0, 0, 0, 0, 0 };
     static byte[] NewReport() => new byte[20] { 0x11, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
-    static FileStream? TryOpenReceiverCollection()
+    static FileStream? TryOpenReceiverCollection(ushort usage)
     {
         HidD_GetHidGuid(out Guid hidGuid);
         IntPtr set = SetupDiGetClassDevs(ref hidGuid, null, IntPtr.Zero, DigcfPresent | DigcfDeviceInterface);
@@ -572,7 +674,7 @@ public sealed class HidppDevice : IDisposable
                     try
                     {
                         var caps = new HidpCaps { Reserved = new ushort[17] };
-                        correctUsage = HidP_GetCaps(preparsed, ref caps) == 0x00110000 && caps.UsagePage == VendorUsagePage && caps.Usage == LongReportUsage;
+                        correctUsage = HidP_GetCaps(preparsed, ref caps) == 0x00110000 && caps.UsagePage == VendorUsagePage && caps.Usage == usage;
                     }
                     finally { HidD_FreePreparsedData(preparsed); }
                     if (!correctUsage) continue;
@@ -592,6 +694,7 @@ public sealed class HidppDevice : IDisposable
         if (disposed) return;
         disposed = true;
         var io = stream;
+        var pointerIo = pointerSpeedStream;
         try { cancellation?.Cancel(); } catch { }          // 1. stop the reader
         try { ClearPressed(); } catch { }                   // 2. release pressed-button state
         if (io != null && controlsIndex != 0)               // 3. restore all six, best effort
@@ -602,6 +705,8 @@ public sealed class HidppDevice : IDisposable
             finally { if (got) { try { ioGate.Release(); } catch { } } }
         }
         try { io?.Dispose(); } catch { }                    // 4. only now close the stream
+        try { pointerIo?.Dispose(); } catch { }
+        pointerSpeedStream = null;
         try { worker?.Wait(700); } catch { }
         try { cancellation?.Dispose(); } catch { }          // 5. sync resources
         try { ioGate.Dispose(); } catch { }
