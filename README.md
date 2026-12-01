@@ -7,4 +7,4 @@ Point and scroll settings include device-side pointer speed, standard or inverte
 
 Use Settings to reset button bindings.
 
-The Actions library groups built-in actions into recommended, media, mouse, keyboard, and Windows shortcuts. Media actions control system volume and the active media session; Windows shortcuts include desktop, task view, clipboard history, screenshots, and common system locations.
+The Actions library groups built-in actions into recommended, media, mouse, keyboard, and Windows shortcuts. Media actions control system volume and the active media session; Windows shortcuts include desktop, task view, clipboard history, screenshots, and common system locations. Create reusable PowerShell actions with a one-line command; they run non-interactively in a hidden Windows PowerShell process when triggered. Only use commands you trust.

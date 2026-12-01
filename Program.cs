@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -95,7 +97,8 @@ public sealed class MainForm : Form
 
     ItemList libraryList = null!;
     TextField librarySearch = null!;
-    TextField nameField = null!, shortcutField = null!;
+    TextField nameField = null!, shortcutField = null!, commandField = null!;
+    BufferedTable shortcutEntry = null!;
     Segmented typeSeg = null!, targetSeg = null!, layerSeg = null!;
     Segmented libraryScope = null!;
     Segmented scrollDirection = null!;
@@ -853,7 +856,7 @@ public sealed class MainForm : Form
         AddRow(t, nameField, 46, new Padding(0, 0, 0, UI.Px(6)));
 
         AddRow(t, new TextLabel("Behavior", 9f, true, label), 32);
-        typeSeg = new Segmented { Items = new[] { "Hold", "Click", "Shortcut" } };
+        typeSeg = new Segmented { Items = new[] { "Hold", "Click", "Shortcut", "PowerShell" } };
         typeSeg.SelectedIndexChanged += (_, _) => UpdateNewActionForm();
         AddRow(t, typeSeg, 46, new Padding(0, 0, 0, UI.Px(6)));
 
@@ -865,6 +868,8 @@ public sealed class MainForm : Form
         shortcutField = new TextField(null, "e.g. Ctrl + Shift + S") { Dock = DockStyle.Fill, Visible = false };
         shortcutField.ValueChanged += (_, _) => UpdateNewActionForm();
         shortcutField.InputKeyDown += (_, e) => CaptureShortcutKey(e);
+        commandField = new TextField(null, "e.g. Add-Type ...") { Dock = DockStyle.Fill, Visible = false };
+        commandField.ValueChanged += (_, _) => UpdateNewActionForm();
         recordShortcutButton = new Btn("Record", BtnKind.Secondary) { AutoFit = false, Width = UI.Px(82), Dock = DockStyle.Fill, Visible = false };
         recordShortcutButton.Click += (_, _) =>
         {
@@ -873,7 +878,7 @@ public sealed class MainForm : Form
             shortcutField.FocusInput();
             ShowNote("Press the key or key combination to record it. Press Escape to cancel.", UI.TextDim);
         };
-        var shortcutEntry = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2, BackColor = UI.Surface };
+        shortcutEntry = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2, BackColor = UI.Surface };
         shortcutEntry.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         shortcutEntry.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(88)));
         shortcutEntry.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -881,6 +886,7 @@ public sealed class MainForm : Form
         shortcutEntry.Controls.Add(recordShortcutButton, 1, 0);
         swap.Controls.Add(targetSeg);
         swap.Controls.Add(shortcutEntry);
+        swap.Controls.Add(commandField);
         AddRow(t, swap, 46, new Padding(0, 0, 0, UI.Px(6)));
 
         note = new TextLabel("", 9f, false, UI.TextDim) { Wrap = true, AutoFit = false };
@@ -968,11 +974,14 @@ public sealed class MainForm : Form
     void UpdateNewActionForm()
     {
         bool keyboard = typeSeg.SelectedIndex == 2;
-        targetSeg.Visible = !keyboard;
+        bool powershell = typeSeg.SelectedIndex == 3;
+        targetSeg.Visible = !keyboard && !powershell;
+        shortcutEntry.Visible = keyboard;
         shortcutField.Visible = keyboard;
         recordShortcutButton.Visible = keyboard;
+        commandField.Visible = powershell;
         if (!keyboard && recordingShortcut) StopShortcutRecording();
-        targetLabel.Text = keyboard ? "Shortcut" : "Mouse button";
+        targetLabel.Text = keyboard ? "Shortcut" : powershell ? "PowerShell command" : "Mouse button";
         if (!recordingShortcut)
         {
             note.ForeColor = UI.TextDim;
@@ -980,7 +989,8 @@ public sealed class MainForm : Form
             {
                 0 => "Keeps the mouse button pressed for as long as you hold the physical button. Good for dragging.",
                 1 => "Sends a single click each time you press the physical button.",
-                _ => "Type a shortcut or record a key combination. Win shortcuts may need to be typed manually."
+                2 => "Type a shortcut or record a key combination. Win shortcuts may need to be typed manually.",
+                _ => "Runs in hidden, non-interactive Windows PowerShell when triggered. Only use commands you trust."
             };
         }
     }
@@ -1067,6 +1077,7 @@ public sealed class MainForm : Form
         nameField.Value = action.Name;
         typeSeg.SelectedIndex = action.Type;
         shortcutField.Value = action.Shortcut ?? "";
+        commandField.Value = action.PowerShellCommand ?? "";
         int targetIndex = Array.IndexOf(TargetNames, action.MouseTarget);
         targetSeg.SelectedIndex = targetIndex >= 0 ? targetIndex : 0;
         StopShortcutRecording();
@@ -1082,6 +1093,7 @@ public sealed class MainForm : Form
         editingActionName = null;
         nameField.Value = "";
         shortcutField.Value = "";
+        commandField.Value = "";
         typeSeg.SelectedIndex = 0;
         targetSeg.SelectedIndex = 0;
         note.ForeColor = UI.TextDim;
@@ -1118,11 +1130,16 @@ public sealed class MainForm : Form
             return;
         }
 
-        string? mouse = null, key = null;
+        string? mouse = null, key = null, command = null;
         if (type == 2)
         {
             key = shortcutField.Value.Trim();
             if (!TryParseShortcut(key, out _, out var error)) { ShowNote(error ?? "That shortcut isn't valid.", UI.Danger); shortcutField.FocusInput(); return; }
+        }
+        else if (type == 3)
+        {
+            command = commandField.Value.Trim();
+            if (command.Length == 0) { ShowNote("Enter a PowerShell command first.", UI.Danger); commandField.FocusInput(); return; }
         }
         else mouse = TargetNames[Math.Max(0, targetSeg.SelectedIndex)];
 
@@ -1139,11 +1156,12 @@ public sealed class MainForm : Form
                 shiftDoubleTapBindings[binding.Key] = name;
         }
         customActions.RemoveAll(a => a.Name.Equals(previousName ?? name, StringComparison.OrdinalIgnoreCase));
-        customActions.Add(new CustomAction(name, type, mouse, key));
+        customActions.Add(new CustomAction(name, type, mouse, key, command));
         if (previousName == null)
         {
             nameField.Value = "";
             shortcutField.Value = "";
+            commandField.Value = "";
         }
         else editingActionName = name;
         SaveConfig();
@@ -1324,6 +1342,17 @@ public sealed class MainForm : Form
             return;
         }
 
+        if (def.Kind == "PowerShell")
+        {
+            if (string.IsNullOrWhiteSpace(def.Command))
+            {
+                SetStatus("This PowerShell action has no command.");
+                return;
+            }
+            RunPowerShellCommand(def.Command);
+            return;
+        }
+
         if (def.Kind == "System key" && SystemKeys.TryGetValue(actionName, out byte systemKey))
         {
             SendSystemKey(systemKey);
@@ -1385,6 +1414,35 @@ public sealed class MainForm : Form
             int count = heldTargetCounts.GetValueOrDefault(target);
             heldTargetCounts[target] = count + 1;
             if (count == 0) SendMouseTarget(target, true);
+        }
+    }
+
+    void RunPowerShellCommand(string command)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden
+        };
+        startInfo.ArgumentList.Add("-NoProfile");
+        startInfo.ArgumentList.Add("-NonInteractive");
+        startInfo.ArgumentList.Add("-Command");
+        startInfo.ArgumentList.Add(command);
+
+        try
+        {
+            using var process = Process.Start(startInfo);
+            if (process == null) SetStatus("Could not start Windows PowerShell.");
+        }
+        catch (Win32Exception ex)
+        {
+            SetStatus($"Could not start Windows PowerShell: {ex.Message}");
+        }
+        catch (InvalidOperationException ex)
+        {
+            SetStatus($"Could not start Windows PowerShell: {ex.Message}");
         }
     }
 
@@ -1753,15 +1811,17 @@ public sealed class MainForm : Form
 sealed record ButtonPress(string ActionName, string? DoubleTapActionName, bool IsDoubleTap, bool IsImmediate);
 sealed record PendingTap(string ActionName, string DoubleTapActionName, bool SingleActionAlreadyExecuted, System.Windows.Forms.Timer Timer);
 
-public record ActionDef(string Name, string Category, string Kind, string Detail, int? CustomType, string? Target);
+public record ActionDef(string Name, string Category, string Kind, string Detail, int? CustomType, string? Target, string? Command = null);
 
 public sealed class CustomAction
 {
-    public string Name { get; set; } = ""; public int Type { get; set; } public string? MouseTarget { get; set; } public string? Shortcut { get; set; }
+    public string Name { get; set; } = ""; public int Type { get; set; } public string? MouseTarget { get; set; } public string? Shortcut { get; set; } public string? PowerShellCommand { get; set; }
     public CustomAction() { }
-    public CustomAction(string n, int t, string? m, string? k) { Name = n; Type = t; MouseTarget = m; Shortcut = k; }
-    public string Description => Type == 2 ? "Keyboard shortcut · " + Shortcut : (Type == 0 ? "Hold native " : "Click native ") + MouseTarget;
-    public ActionDef ToDef() => new(Name, "Custom actions", Type == 2 ? "Keyboard shortcut" : "Mouse button", Description, Type, MouseTarget);
+    public CustomAction(string n, int t, string? m, string? k, string? command) { Name = n; Type = t; MouseTarget = m; Shortcut = k; PowerShellCommand = command; }
+    public string Description => Type == 2 ? "Keyboard shortcut · " + Shortcut : Type == 3 ? "PowerShell · " + PowerShellCommand : (Type == 0 ? "Hold native " : "Click native ") + MouseTarget;
+    public ActionDef ToDef() => Type == 3
+        ? new ActionDef(Name, "Custom actions", "PowerShell", Description, Type, null, PowerShellCommand)
+        : new ActionDef(Name, "Custom actions", Type == 2 ? "Keyboard shortcut" : "Mouse button", Description, Type, MouseTarget);
 }
 
 public sealed class Config
