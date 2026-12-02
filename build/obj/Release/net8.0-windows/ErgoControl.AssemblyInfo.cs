@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("ErgoControl")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+aeb28ff5d342f4bbbdd8e7f7f6be2de56156d841")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+ec21081b53c55dae6c7a08605c538e314882bcc4")]
 [assembly: System.Reflection.AssemblyProductAttribute("ErgoControl")]
 [assembly: System.Reflection.AssemblyTitleAttribute("ErgoControl")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

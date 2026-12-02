@@ -53,6 +53,8 @@ public sealed class MainForm : Form
     readonly Dictionary<string, List<byte>> toggledShortcutHolds = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<byte, int> heldShortcutKeyCounts = new();
     readonly Dictionary<string, System.Windows.Forms.Timer> pendingLeftClicks = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, System.Windows.Forms.Timer> timedMouseReleases = new(StringComparer.OrdinalIgnoreCase);
+    int timedMouseReleaseSequence;
     bool allowExit;
     bool editingShift;                       // which layer the Buttons screen is editing
     string? editingAppProfile;
@@ -93,6 +95,7 @@ public sealed class MainForm : Form
     const string AppBaseLayer = "\u0001app-base-layer";
     const int DoubleTapWindowMs = 300;
     const int LeftClickHoldThresholdMs = 150;
+    const int SyntheticClickDurationMs = 50;
     static readonly string[] DivertedButtons = { "Middle button", "Back", "Forward", "Precision Mode", "Wheel tilt left", "Wheel tilt right" };
     static readonly Dictionary<string, string> FriendlyAppNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -867,7 +870,6 @@ public sealed class MainForm : Form
                 try
                 {
                     mainWindowHandle = process.MainWindowHandle;
-                    if (mainWindowHandle == IntPtr.Zero) continue;
                     processName = process.ProcessName;
                     processId = (uint)process.Id;
                 }
@@ -879,14 +881,17 @@ public sealed class MainForm : Form
                 {
                     if (IsSystemHostProcess(processName))
                     {
-                        EnumChildWindows(mainWindowHandle, (child, _) =>
+                        if (mainWindowHandle != IntPtr.Zero)
                         {
-                            if (GetWindowThreadProcessId(child, out uint childProcessId) == 0 ||
-                                childProcessId == 0 || childProcessId == processId)
+                            EnumChildWindows(mainWindowHandle, (child, _) =>
+                            {
+                                if (GetWindowThreadProcessId(child, out uint childProcessId) == 0 ||
+                                    childProcessId == 0 || childProcessId == processId)
+                                    return true;
+                                AddRunningAppProfile(running, GetApplicationIdForProcess(childProcessId));
                                 return true;
-                            AddRunningAppProfile(running, GetApplicationIdForProcess(childProcessId));
-                            return true;
-                        }, IntPtr.Zero);
+                            }, IntPtr.Zero);
+                        }
                     }
                     else
                         AddRunningAppProfile(running, GetApplicationIdForProcess(processId));
@@ -3012,6 +3017,12 @@ public sealed class MainForm : Form
             timer.Dispose();
         }
         pendingLeftClicks.Clear();
+        foreach (var timer in timedMouseReleases.Values)
+        {
+            timer.Stop();
+            timer.Dispose();
+        }
+        timedMouseReleases.Clear();
         foreach (var pending in pendingTaps.Values)
         {
             pending.Timer.Stop();
@@ -3243,12 +3254,28 @@ public sealed class MainForm : Form
     {
         string name = target ?? "";
 
+        if (name.StartsWith("Left", StringComparison.OrdinalIgnoreCase))
+        {
+            var input = new[]
+            {
+                new NativeInput
+                {
+                    Type = 0,
+                    Data = new NativeInputUnion
+                    {
+                        Mouse = new NativeMouseInput { Flags = down ? 0x0002u : 0x0004u }
+                    }
+                }
+            };
+            if (SendInput(1, input, Marshal.SizeOf<NativeInput>()) != 1)
+                SetStatus("Windows could not inject the left mouse button.");
+            return;
+        }
+
         uint flag;
         uint data = 0;
 
-        if (name.StartsWith("Left", StringComparison.OrdinalIgnoreCase))
-            flag = down ? 0x0002u : 0x0004u;
-        else if (name.StartsWith("Right", StringComparison.OrdinalIgnoreCase))
+        if (name.StartsWith("Right", StringComparison.OrdinalIgnoreCase))
             flag = down ? 0x0008u : 0x0010u;
         else if (name.StartsWith("Middle", StringComparison.OrdinalIgnoreCase))
             flag = down ? 0x0020u : 0x0040u;
@@ -3270,16 +3297,19 @@ public sealed class MainForm : Form
 
     void SendLeftClick()
     {
-        var inputs = new[]
-        {
-            new NativeInput { Type = 0, Data = new NativeInputUnion { Mouse = new NativeMouseInput { Flags = 0x0002 } } },
-            new NativeInput { Type = 0, Data = new NativeInputUnion { Mouse = new NativeMouseInput { Flags = 0x0004 } } }
-        };
-        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
-        if (sent == inputs.Length) return;
+        string source = $"$synthetic-left-click-{++timedMouseReleaseSequence}";
+        BeginMouseTargetHold(source, "Left mouse button");
 
-        if (sent > 0) SendMouseTarget("Left mouse button", false);
-        SetStatus("Windows could not inject the left click.");
+        var timer = new System.Windows.Forms.Timer { Interval = SyntheticClickDurationMs };
+        timedMouseReleases[source] = timer;
+        timer.Tick += (_, _) =>
+        {
+            if (!timedMouseReleases.Remove(source, out var current) || !ReferenceEquals(current, timer)) return;
+            timer.Stop();
+            timer.Dispose();
+            ReleaseSource(source);
+        };
+        timer.Start();
     }
 
     // MOUSEEVENTF_WHEEL; 120 = one notch forward (up). Smaller amounts are fine and give smooth scrolling.
