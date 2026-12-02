@@ -33,6 +33,8 @@ public sealed class MainForm : Form
     readonly Dictionary<string, string> shiftBindings = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, string> doubleTapBindings = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, string> shiftDoubleTapBindings = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, string> tripleTapBindings = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, string> shiftTripleTapBindings = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, AppBindingProfile> appProfiles = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, DiscoveredApplication> discoveredApplications = new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> runningAppProfileKeys = new(StringComparer.OrdinalIgnoreCase);
@@ -163,11 +165,14 @@ public sealed class MainForm : Form
     Btn saveActionButton = null!, cancelActionButton = null!, recordShortcutButton = null!;
     string? editingActionName;
     bool recordingShortcut;
+    IntPtr shortcutCaptureHook;
+    readonly LowLevelKeyboardProc shortcutCaptureHookProc;
     readonly HashSet<Keys> pressedShortcutModifiers = new();
     readonly HashSet<string> recordedShortcutModifiers = new(StringComparer.OrdinalIgnoreCase);
 
     public MainForm()
     {
+        shortcutCaptureHookProc = ShortcutCaptureHookCallback;
         UI.Scale = DeviceDpi / 96f;
         AutoScaleMode = AutoScaleMode.None;
         KeyPreview = true;
@@ -269,6 +274,7 @@ public sealed class MainForm : Form
 
         FormClosing += (_, e) =>
         {
+            StopShortcutRecording();
             if (!allowExit)
             {
                 e.Cancel = true;
@@ -294,10 +300,34 @@ public sealed class MainForm : Form
                 SaveConfig();
             }
         };
+        Deactivate += (_, _) =>
+        {
+            if (recordingShortcut) StopShortcutRecording();
+        };
     }
 
     // ── window chrome ────────────────────────────────────────────────────────────────────────
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    const int WhKeyboardLl = 13;
+    const int WmKeyDown = 0x0100, WmKeyUp = 0x0101, WmSysKeyDown = 0x0104, WmSysKeyUp = 0x0105;
+    delegate IntPtr LowLevelKeyboardProc(int code, IntPtr wParam, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)]
+    struct LowLevelKeyboardInput
+    {
+        public uint VkCode;
+        public uint ScanCode;
+        public uint Flags;
+        public uint Time;
+        public IntPtr ExtraInfo;
+    }
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr SetWindowsHookEx(int hookId, LowLevelKeyboardProc callback, IntPtr module, uint threadId);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")]
+    static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr GetModuleHandle(string? moduleName);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", SetLastError = true)] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
     delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
@@ -327,13 +357,23 @@ public sealed class MainForm : Form
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        if (recordingShortcut) CaptureShortcutKey(e);
+        if (recordingShortcut)
+        {
+            CaptureShortcutKey(e);
+            return;
+        }
         base.OnKeyDown(e);
     }
 
     protected override void OnKeyUp(KeyEventArgs e)
     {
-        if (recordingShortcut) CaptureShortcutModifierKeyUp(e);
+        if (recordingShortcut)
+        {
+            CaptureShortcutModifierKeyUp(e);
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return;
+        }
         base.OnKeyUp(e);
     }
 
@@ -878,11 +918,15 @@ public sealed class MainForm : Form
         runningAppProfile.ShiftBindings.Clear();
         runningAppProfile.DoubleTapBindings.Clear();
         runningAppProfile.ShiftDoubleTapBindings.Clear();
+        runningAppProfile.TripleTapBindings.Clear();
+        runningAppProfile.ShiftTripleTapBindings.Clear();
         runningProfileConflicts.Clear();
         MergeRunningBindings(profiles, profile => profile.Bindings, runningAppProfile.Bindings, "Base");
         MergeRunningBindings(profiles, profile => profile.ShiftBindings, runningAppProfile.ShiftBindings, "Shift");
         MergeRunningBindings(profiles, profile => profile.DoubleTapBindings, runningAppProfile.DoubleTapBindings, "Double-tap");
         MergeRunningBindings(profiles, profile => profile.ShiftDoubleTapBindings, runningAppProfile.ShiftDoubleTapBindings, "Shift double-tap");
+        MergeRunningBindings(profiles, profile => profile.TripleTapBindings, runningAppProfile.TripleTapBindings, "Triple-tap");
+        MergeRunningBindings(profiles, profile => profile.ShiftTripleTapBindings, runningAppProfile.ShiftTripleTapBindings, "Shift triple-tap");
 
         string conflictSignature = string.Join("|", runningProfileConflicts.OrderBy(key => key, StringComparer.OrdinalIgnoreCase));
         if (conflictSignature.Length > 0 && conflictSignature != lastAppProfileConflict)
@@ -1529,14 +1573,14 @@ public sealed class MainForm : Form
         if (layerHint.Parent is Panel bar) CenterLayerBarControls(bar);
     }
 
-    // Puts every button, scroll, and double-tap binding on both layers back to its default. Custom actions are kept.
+    // Puts every button, scroll, and tap-gesture binding on both layers back to its default. Custom actions are kept.
     void ResetBindings()
     {
         if (!AllBindingMaps().Any(map => map.Count > 0))
         { SetStatus("Everything is already at its defaults."); return; }
 
         var answer = MessageBox.Show(this,
-            "Reset every button, scroll, and double-tap binding, including app profiles, to its default?\n\nYour custom actions and app profiles are kept.",
+            "Reset every button, scroll, and tap-gesture binding, including app profiles, to its default?\n\nYour custom actions and app profiles are kept.",
             "Reset to defaults", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes) return;
 
@@ -1754,7 +1798,7 @@ public sealed class MainForm : Form
         sheetHeading.Trailing = close;
         AddRow(t, sheetHeading, 84);
 
-        gestureSeg = new Segmented { Items = new[] { "Single press", "Double-tap" }, Dock = DockStyle.Fill };
+        gestureSeg = new Segmented { Items = new[] { "Single press", "Double-tap", "Triple-tap" }, Dock = DockStyle.Fill };
         gestureSeg.SelectedIndexChanged += (_, _) =>
         {
             if (selectedSource == null) return;
@@ -1773,35 +1817,21 @@ public sealed class MainForm : Form
         sheetList.RowClicked += row =>
         {
             if (selectedSource == null || row.Tag is not string name) return;
-            bool doubleTap = gestureSeg.SelectedIndex == 1;
-            if (doubleTap)
+            int gestureIndex = gestureSeg.SelectedIndex;
+            var map = EditingBindingMap(gestureIndex);
+            if (name == UseGlobalBinding) map.Remove(selectedSource);
+            else if (editingShift && name == Inherit)
             {
-                var map = EditingBindingMap(true);
-                if (name == UseGlobalBinding) map.Remove(selectedSource);
-                else if (editingShift && name == Inherit)
-                {
-                    if (editingAppProfile == null) map.Remove(selectedSource);
-                    else map[selectedSource] = AppBaseLayer;
-                }
-                else map[selectedSource] = name;
+                if (editingAppProfile == null) map.Remove(selectedSource);
+                else map[selectedSource] = AppBaseLayer;
             }
-            else
-            {
-                var map = EditingBindingMap(false);
-                if (name == UseGlobalBinding) map.Remove(selectedSource);
-                else if (editingShift && name == Inherit)
-                {
-                    if (editingAppProfile == null) map.Remove(selectedSource);
-                    else map[selectedSource] = AppBaseLayer;
-                }
-                else map[selectedSource] = name;
-            }
+            else map[selectedSource] = name;
             bool saved = SaveConfig();
             RebuildRunningAppProfile();
             SyncWheelDiversion(true);
             RebuildSheet(true);
             mouseView.Invalidate();
-            string gesture = doubleTap ? "Double-tap" : "Single press";
+            string gesture = GestureName(gestureIndex);
             if (saved)
                 SetStatus(name == UseGlobalBinding
                     ? $"{selectedSource} ({gesture}) now uses its global binding."
@@ -1821,7 +1851,7 @@ public sealed class MainForm : Form
         mouseView.Selected = source;
         sheetHeading.Title = SheetTitle(source);
         gestureSeg.SelectedIndex = 0;
-        gestureSeg.Visible = SupportsDoubleTap(source);
+        gestureSeg.Visible = SupportsTapGestures(source);
         UpdateSheetSubtitle(source);
         sheetSearch.Value = "";
         buttonsGrid.ColumnStyles[1].Width = UI.F(380);
@@ -1830,8 +1860,16 @@ public sealed class MainForm : Form
         sheetList.ScrollToSelected();
     }
 
-    static bool SupportsDoubleTap(string source) =>
+    static bool SupportsTapGestures(string source) =>
         source is not (ScrollUp or ScrollDown or "Left click" or "Right click");
+
+    static string GestureName(int gestureIndex) => gestureIndex switch
+    {
+        0 => "Single press",
+        1 => "Double-tap",
+        2 => "Triple-tap",
+        _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+    };
 
     void UpdateSheetSubtitle(string source)
     {
@@ -1841,11 +1879,17 @@ public sealed class MainForm : Form
         sheetHeading.Subtitle = wheelSource && badge.State == BadgeState.Connected && hidpp?.WheelSupported != true
             ? "This mouse doesn't allow wheel rebinding, so this has no effect"
             : gestureSeg.SelectedIndex == 1
-                ? "Choose the action for two quick taps"
-                : SupportsDoubleTap(source) && GetDisplayedDoubleTapMapping(source) != "Unassigned"
+                ? GetDisplayedTripleTapMapping(source) != "Unassigned"
+                    ? $"Two taps wait up to {DoubleTapWindowMs} ms for a third"
+                    : "Choose the action for two quick taps"
+                : gestureSeg.SelectedIndex == 2
+                    ? "Choose the action for three quick taps"
+                    : SupportsTapGestures(source) &&
+                      (GetDisplayedDoubleTapMapping(source) != "Unassigned" ||
+                       GetDisplayedTripleTapMapping(source) != "Unassigned")
                     ? singleActionIsHold
-                        ? "Hold actions stay immediate when double-tap is assigned"
-                        : $"Single presses wait up to {DoubleTapWindowMs} ms for a double-tap"
+                        ? "Hold actions stay immediate when tap gestures are assigned"
+                        : $"Single presses wait up to {DoubleTapWindowMs} ms for another tap"
                     : "Choose what this button does";
     }
 
@@ -1860,16 +1904,16 @@ public sealed class MainForm : Form
     void RebuildSheet(bool keepScroll)
     {
         if (selectedSource == null) return;
-        bool doubleTap = gestureSeg.SelectedIndex == 1;
-        var map = EditingBindingMap(doubleTap);
+        int gestureIndex = gestureSeg.SelectedIndex;
+        var map = EditingBindingMap(gestureIndex);
         string current = editingAppProfile != null
             ? map.TryGetValue(selectedSource, out var appValue)
                 ? appValue == AppBaseLayer ? Inherit : appValue
                 : UseGlobalBinding
             : editingShift
                 ? map.GetValueOrDefault(selectedSource) ?? Inherit
-                : doubleTap ? BaseDoubleTapBinding(selectedSource) : BaseBinding(selectedSource);
-        sheetList.SetRows(BuildRows(current, sheetSearch.Value.Trim(), false, selectedSource, 0, doubleTap), keepScroll);
+                : BaseGestureBinding(selectedSource, gestureIndex);
+        sheetList.SetRows(BuildRows(current, sheetSearch.Value.Trim(), false, selectedSource, 0, gestureIndex > 0), keepScroll);
     }
 
     // ── Actions screen ───────────────────────────────────────────────────────────────────────
@@ -1927,9 +1971,14 @@ public sealed class MainForm : Form
             pressedShortcutModifiers.Clear();
             recordedShortcutModifiers.Clear();
             recordingShortcut = true;
+            bool keyboardCaptureAvailable = StartShortcutCaptureHook(out int hookError);
             recordShortcutButton.Text = "Listening";
             shortcutField.FocusInput();
-            ShowNote("Press the key or key combination to record it. Press Escape to cancel.", UI.TextDim);
+            ShowNote(
+                keyboardCaptureAvailable
+                    ? "Press the key or key combination to record it. Keys are intercepted while listening; Escape cancels."
+                    : $"Keyboard capture is unavailable (Win32 error {hookError}); other keys may not be diverted.",
+                keyboardCaptureAvailable ? UI.TextDim : UI.Danger);
         };
         shortcutEntry = new BufferedTable { RowCount = 1, ColumnCount = 2, BackColor = UI.Surface };
         shortcutEntry.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -2075,7 +2124,7 @@ public sealed class MainForm : Form
         {
             note.ForeColor = UI.TextDim;
             note.Text = shortcut
-                ? "Click Record or type a combination (Win keys must be typed). " + ShortcutBehaviorNote(shortcutBehaviorChoice.SelectedIndex)
+                ? "Click Record or type a combination. " + ShortcutBehaviorNote(shortcutBehaviorChoice.SelectedIndex)
                 : "Runs hidden in Windows PowerShell each time the button is pressed. Only use commands you trust.";
         }
     }
@@ -2118,6 +2167,7 @@ public sealed class MainForm : Form
         if (pressedShortcutModifiers.Any(key => ShortcutModifierName(key) == "Ctrl") || e.Control) parts.Add("Ctrl");
         if (pressedShortcutModifiers.Any(key => ShortcutModifierName(key) == "Alt") || e.Alt) parts.Add("Alt");
         if (pressedShortcutModifiers.Any(key => ShortcutModifierName(key) == "Shift") || e.Shift) parts.Add("Shift");
+        if (pressedShortcutModifiers.Any(key => ShortcutModifierName(key) == "Win")) parts.Add("Win");
         parts.Add(key);
         shortcutField.Value = string.Join(" + ", parts);
         StopShortcutRecording();
@@ -2131,7 +2181,7 @@ public sealed class MainForm : Form
         pressedShortcutModifiers.Remove(e.KeyCode);
         if (pressedShortcutModifiers.Count > 0 || recordedShortcutModifiers.Count == 0) return;
 
-        var parts = new[] { "Ctrl", "Alt", "Shift" }
+        var parts = new[] { "Ctrl", "Alt", "Shift", "Win" }
             .Where(recordedShortcutModifiers.Contains)
             .ToList();
         shortcutField.Value = string.Join(" + ", parts);
@@ -2144,6 +2194,7 @@ public sealed class MainForm : Form
         Keys.ControlKey or Keys.LControlKey or Keys.RControlKey => "Ctrl",
         Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey => "Shift",
         Keys.Menu or Keys.LMenu or Keys.RMenu => "Alt",
+        Keys.LWin or Keys.RWin => "Win",
         _ => null
     };
 
@@ -2152,9 +2203,9 @@ public sealed class MainForm : Form
         int value = (int)key;
         if (value >= (int)Keys.A && value <= (int)Keys.Z) return ((char)('A' + value - (int)Keys.A)).ToString();
         if (value >= (int)Keys.D0 && value <= (int)Keys.D9) return ((char)('0' + value - (int)Keys.D0)).ToString();
-        if (value >= (int)Keys.NumPad0 && value <= (int)Keys.NumPad9) return ((char)('0' + value - (int)Keys.NumPad0)).ToString();
+        if (value >= (int)Keys.NumPad0 && value <= (int)Keys.NumPad9) return "Numpad" + (value - (int)Keys.NumPad0);
         if (value >= (int)Keys.F1 && value <= (int)Keys.F24) return "F" + (value - (int)Keys.F1 + 1);
-        return key switch
+        string? knownName = key switch
         {
             Keys.Tab => "Tab",
             Keys.Enter => "Enter",
@@ -2172,16 +2223,107 @@ public sealed class MainForm : Form
             Keys.Right => "Right",
             Keys.Down => "Down",
             Keys.PrintScreen => "PrintScreen",
+            Keys.CapsLock => "CapsLock",
+            Keys.NumLock => "NumLock",
+            Keys.Scroll => "ScrollLock",
+            Keys.Pause => "Pause",
+            Keys.Apps => "Apps",
+            Keys.Clear => "Clear",
+            Keys.Select => "Select",
+            Keys.Print => "Print",
+            Keys.Execute => "Execute",
+            Keys.Help => "Help",
+            Keys.Multiply => "NumpadMultiply",
+            Keys.Add => "NumpadAdd",
+            Keys.Separator => "NumpadSeparator",
+            Keys.Subtract => "NumpadSubtract",
+            Keys.Decimal => "NumpadDecimal",
+            Keys.Divide => "NumpadDivide",
+            Keys.OemSemicolon => "SemicolonKey",
+            Keys.Oemplus => "EqualsKey",
+            Keys.Oemcomma => "CommaKey",
+            Keys.OemMinus => "MinusKey",
+            Keys.OemPeriod => "PeriodKey",
+            Keys.OemQuestion => "SlashKey",
+            Keys.Oemtilde => "BacktickKey",
+            Keys.OemOpenBrackets => "LeftBracketKey",
+            Keys.OemPipe => "BackslashKey",
+            Keys.OemCloseBrackets => "RightBracketKey",
+            Keys.OemQuotes => "QuoteKey",
+            Keys.Oem8 => "Oem8",
+            Keys.Oem102 => "IntlBackslashKey",
+            Keys.BrowserBack => "BrowserBack",
+            Keys.BrowserForward => "BrowserForward",
+            Keys.BrowserRefresh => "BrowserRefresh",
+            Keys.BrowserStop => "BrowserStop",
+            Keys.BrowserSearch => "BrowserSearch",
+            Keys.BrowserFavorites => "BrowserFavorites",
+            Keys.BrowserHome => "BrowserHome",
+            Keys.VolumeMute => "VolumeMute",
+            Keys.VolumeDown => "VolumeDown",
+            Keys.VolumeUp => "VolumeUp",
+            Keys.MediaNextTrack => "MediaNextTrack",
+            Keys.MediaPreviousTrack => "MediaPreviousTrack",
+            Keys.MediaStop => "MediaStop",
+            Keys.MediaPlayPause => "MediaPlayPause",
+            Keys.LaunchMail => "LaunchMail",
+            Keys.SelectMedia => "SelectMedia",
+            Keys.LaunchApplication1 => "LaunchApplication1",
+            Keys.LaunchApplication2 => "LaunchApplication2",
             _ => null
         };
+        if (knownName != null) return knownName;
+        return value is > 0 and < 0xFF ? $"VK_{value:X2}" : null;
     }
 
     void StopShortcutRecording()
     {
         recordingShortcut = false;
+        if (shortcutCaptureHook != IntPtr.Zero)
+        {
+            if (UnhookWindowsHookEx(shortcutCaptureHook))
+                shortcutCaptureHook = IntPtr.Zero;
+            else
+                SetStatus($"Couldn't stop keyboard capture (Win32 error {Marshal.GetLastWin32Error()}).");
+        }
         pressedShortcutModifiers.Clear();
         recordedShortcutModifiers.Clear();
         if (recordShortcutButton != null) recordShortcutButton.Text = "Record";
+    }
+
+    bool StartShortcutCaptureHook(out int error)
+    {
+        error = 0;
+        if (shortcutCaptureHook != IntPtr.Zero) return true;
+
+        shortcutCaptureHook = SetWindowsHookEx(WhKeyboardLl, shortcutCaptureHookProc, GetModuleHandle(null), 0);
+        if (shortcutCaptureHook != IntPtr.Zero) return true;
+
+        error = Marshal.GetLastWin32Error();
+        return false;
+    }
+
+    IntPtr ShortcutCaptureHookCallback(int code, IntPtr wParam, IntPtr lParam)
+    {
+        if (code >= 0 && recordingShortcut)
+        {
+            int message = wParam.ToInt32();
+            if (message is WmKeyDown or WmSysKeyDown or WmKeyUp or WmSysKeyUp)
+            {
+                var input = Marshal.PtrToStructure<LowLevelKeyboardInput>(lParam);
+                if (input.VkCode is > 0 and < 0xFF)
+                {
+                    var key = (Keys)input.VkCode;
+                    if (message is WmKeyDown or WmSysKeyDown)
+                        CaptureShortcutKey(new KeyEventArgs(key));
+                    else
+                        CaptureShortcutModifierKeyUp(new KeyEventArgs(key));
+                    return new IntPtr(1);
+                }
+            }
+        }
+
+        return CallNextHookEx(shortcutCaptureHook, code, wParam, lParam);
     }
 
     void EditCustomAction(CustomAction action)
@@ -2306,7 +2448,7 @@ public sealed class MainForm : Form
     // ── shared list content ──────────────────────────────────────────────────────────────────
     // forSource is set when the list is for assigning a button (not the library): it hides actions that make no
     // sense there and, on the shift layer, adds the "Same as base layer" row.
-    List<ListRow> BuildRows(string? selectedName, string filter, bool deletable, string? forSource = null, int libraryScopeIndex = 0, bool forDoubleTap = false)
+    List<ListRow> BuildRows(string? selectedName, string filter, bool deletable, string? forSource = null, int libraryScopeIndex = 0, bool forTapGesture = false)
     {
         var all = actions.Values.Concat(customActions.Select(c => c.ToDef())).ToList();
         var priorityNames = new List<string>();
@@ -2315,7 +2457,7 @@ public sealed class MainForm : Form
         if (forSource != null)
         {
             // A layer switch needs a diverted button that has a press and a release: not the wheel, not left/right click.
-            bool cannotShift = forDoubleTap || forSource is ScrollUp or ScrollDown or "Left click" or "Right click";
+            bool cannotShift = forTapGesture || forSource is ScrollUp or ScrollDown or "Left click" or "Right click";
             if (editingShift || cannotShift) all.RemoveAll(a => a.Name == ShiftHold);
             if (editingAppProfile != null)
             {
@@ -2386,53 +2528,83 @@ public sealed class MainForm : Form
         return AppBaseDoubleTapBinding(source, profile);
     }
 
+    string GetDisplayedTripleTapMapping(string source)
+    {
+        var profile = EditingAppProfile();
+        if (editingShift)
+        {
+            if (profile != null && profile.ShiftTripleTapBindings.TryGetValue(source, out var appOver))
+                return appOver == AppBaseLayer ? AppBaseTripleTapBinding(source, profile) : appOver;
+            if (shiftTripleTapBindings.TryGetValue(source, out var globalOver)) return globalOver;
+        }
+        return AppBaseTripleTapBinding(source, profile);
+    }
+
     bool IsMappingInherited(string source) => editingAppProfile != null
-        ? !EditingBindingMap(false).ContainsKey(source)
+        ? !EditingBindingMap(0).ContainsKey(source)
         : editingShift && !shiftBindings.ContainsKey(source);
 
     AppBindingProfile? EditingAppProfile() =>
         editingAppProfile != null && appProfiles.TryGetValue(editingAppProfile, out var profile) ? profile : null;
 
-    Dictionary<string, string> EditingBindingMap(bool doubleTap)
+    Dictionary<string, string> EditingBindingMap(int gestureIndex)
     {
         var profile = EditingAppProfile();
         if (profile == null)
-            return editingShift
-                ? doubleTap ? shiftDoubleTapBindings : shiftBindings
-                : doubleTap ? doubleTapBindings : bindings;
-        return editingShift
-            ? doubleTap ? profile.ShiftDoubleTapBindings : profile.ShiftBindings
-            : doubleTap ? profile.DoubleTapBindings : profile.Bindings;
+            return (editingShift, gestureIndex) switch
+            {
+                (false, 0) => bindings,
+                (true, 0) => shiftBindings,
+                (false, 1) => doubleTapBindings,
+                (true, 1) => shiftDoubleTapBindings,
+                (false, 2) => tripleTapBindings,
+                (true, 2) => shiftTripleTapBindings,
+                _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+            };
+        return (editingShift, gestureIndex) switch
+        {
+            (false, 0) => profile.Bindings,
+            (true, 0) => profile.ShiftBindings,
+            (false, 1) => profile.DoubleTapBindings,
+            (true, 1) => profile.ShiftDoubleTapBindings,
+            (false, 2) => profile.TripleTapBindings,
+            (true, 2) => profile.ShiftTripleTapBindings,
+            _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+        };
     }
 
     // ── button handling ──────────────────────────────────────────────────────────────────────
     // Which action a source runs right now: the shift layer's override while any shift button is held, else the base.
-    string ResolveBinding(string source, string? processName)
-    {
-        var profile = AppProfileFor(processName);
-        if (shiftHolders.Count > 0)
-        {
-            if (profile != null && profile.ShiftBindings.TryGetValue(source, out var appOver))
-                return appOver == AppBaseLayer ? AppBaseBinding(source, profile) : appOver;
-            if (shiftBindings.TryGetValue(source, out var globalOver)) return globalOver;
-        }
-        return AppBaseBinding(source, profile);
-    }
+    string ResolveBinding(string source, string? processName) =>
+        ResolveLayerBinding(source, processName, gestureIndex: 0);
+
+    string ResolveDoubleTapBinding(string source, string? processName) =>
+        ResolveLayerBinding(source, processName, gestureIndex: 1);
+
+    string ResolveTripleTapBinding(string source, string? processName) =>
+        ResolveLayerBinding(source, processName, gestureIndex: 2);
 
     void HandleButton(string source, bool pressed)
     {
         // Always process release, even if interception was disabled meanwhile.
         if (!pressed)
         {
-            if (buttonPresses.Remove(source, out var gesture))
+            if (buttonPresses.Remove(source, out var press))
             {
-                if (gesture.IsDoubleTap)
-                    ExecuteAction(source, gesture.ActionName, allowHold: false);
-                else
+                if (press.TapCount == 1)
                 {
-                    if (gesture.IsImmediate) ReleaseSource(source);
-                    SchedulePendingTap(source, gesture.ActionName, gesture.DoubleTapActionName!, gesture.IsImmediate);
+                    if (press.IsImmediate) ReleaseSource(source);
+                    SchedulePendingTap(source, press, tapCount: 1);
                 }
+                else if (press.TapCount == 2)
+                {
+                    if (press.TripleTapActionName != "Unassigned")
+                        SchedulePendingTap(source, press, tapCount: 2);
+                    else if (press.DoubleTapActionName != "Unassigned")
+                        ExecuteAction(source, press.DoubleTapActionName, allowHold: false);
+                }
+                else if (press.TripleTapActionName != "Unassigned")
+                    ExecuteAction(source, press.TripleTapActionName, allowHold: false);
                 return;
             }
             ReleaseSource(source);
@@ -2444,10 +2616,14 @@ public sealed class MainForm : Form
 
         if (pendingTaps.TryGetValue(source, out var pending))
         {
-            pendingTaps.Remove(source);
-            pending.Timer.Stop();
-            pending.Timer.Dispose();
-            buttonPresses[source] = new ButtonPress(pending.DoubleTapActionName!, null, true, false);
+            CancelPendingTap(source, pending);
+            buttonPresses[source] = new ButtonPress(
+                pending.ActionName,
+                pending.DoubleTapActionName,
+                pending.TripleTapActionName,
+                pending.TapCount + 1,
+                false,
+                pending.SingleActionAlreadyExecuted);
             return;
         }
 
@@ -2456,20 +2632,23 @@ public sealed class MainForm : Form
         string? processName = ForegroundProcessName();
         string actionName = ResolveBinding(source, processName);
         string doubleTapAction = ResolveDoubleTapBinding(source, processName);
+        string tripleTapAction = ResolveTripleTapBinding(source, processName);
+        bool hasTapGesture = doubleTapAction != "Unassigned" || tripleTapAction != "Unassigned";
         if (actionName == ShiftHold)
         {
             if (shiftHolders.Count == 0) SetStatus("Shift layer active.");
             shiftHolders.Add(source);
-            if (doubleTapAction != "Unassigned")
-                buttonPresses[source] = new ButtonPress(actionName, doubleTapAction, false, true);
+            if (hasTapGesture)
+                buttonPresses[source] = new ButtonPress(actionName, doubleTapAction, tripleTapAction, 1, true, true);
             return;
         }
 
-        if (doubleTapAction != "Unassigned")
+        if (hasTapGesture)
         {
             bool immediate = IsHoldAction(actionName);
             if (immediate) ExecuteAction(source, actionName, allowHold: true);
-            buttonPresses[source] = new ButtonPress(actionName, doubleTapAction, false, immediate);
+            buttonPresses[source] = new ButtonPress(
+                actionName, doubleTapAction, tripleTapAction, 1, immediate, immediate);
             return;
         }
 
@@ -2484,20 +2663,36 @@ public sealed class MainForm : Form
                actionName is "Left button (hold)" or "Right button (hold)" or "Middle button (hold)";
     }
 
-    void SchedulePendingTap(string source, string actionName, string doubleTapAction, bool singleActionAlreadyExecuted)
+    void SchedulePendingTap(string source, ButtonPress press, int tapCount)
     {
         var timer = new System.Windows.Forms.Timer { Interval = DoubleTapWindowMs };
-        var pending = new PendingTap(actionName, doubleTapAction, singleActionAlreadyExecuted, timer);
+        var pending = new PendingTap(
+            press.ActionName,
+            press.DoubleTapActionName,
+            press.TripleTapActionName,
+            tapCount,
+            press.SingleActionAlreadyExecuted,
+            timer);
         timer.Tick += (_, _) =>
         {
             if (!pendingTaps.TryGetValue(source, out var current) || !ReferenceEquals(current, pending)) return;
             pendingTaps.Remove(source);
             timer.Stop();
             timer.Dispose();
-            if (!singleActionAlreadyExecuted) ExecuteAction(source, actionName, allowHold: false);
+            string actionName = tapCount == 1 ? press.ActionName : press.DoubleTapActionName;
+            bool actionAlreadyExecuted = tapCount == 1 && press.SingleActionAlreadyExecuted;
+            if (!actionAlreadyExecuted && actionName != "Unassigned")
+                ExecuteAction(source, actionName, allowHold: false);
         };
         pendingTaps[source] = pending;
         timer.Start();
+    }
+
+    void CancelPendingTap(string source, PendingTap pending)
+    {
+        pendingTaps.Remove(source);
+        pending.Timer.Stop();
+        pending.Timer.Dispose();
     }
 
     // Runs one action. allowHold is false for sources with no release event (wheel notches), where a
@@ -2834,6 +3029,30 @@ public sealed class MainForm : Form
     static readonly Dictionary<string, byte> KeyNames = new(StringComparer.OrdinalIgnoreCase)
     {
         ["ctrl"] = 0x11, ["control"] = 0x11, ["shift"] = 0x10, ["alt"] = 0x12, ["win"] = 0x5B, ["windows"] = 0x5B,
+        ["capslock"] = 0x14, ["pause"] = 0x13, ["numlock"] = 0x90, ["scrolllock"] = 0x91, ["apps"] = 0x5D,
+        ["clear"] = 0x0C, ["select"] = 0x29, ["print"] = 0x2A, ["execute"] = 0x2B, ["help"] = 0x2F,
+        ["numpadmultiply"] = 0x6A, ["numpadadd"] = 0x6B, ["numpadseparator"] = 0x6C,
+        ["numpadsubtract"] = 0x6D, ["numpaddecimal"] = 0x6E, ["numpaddivide"] = 0x6F,
+        ["numpad0"] = 0x60, ["numpad1"] = 0x61, ["numpad2"] = 0x62, ["numpad3"] = 0x63, ["numpad4"] = 0x64,
+        ["numpad5"] = 0x65, ["numpad6"] = 0x66, ["numpad7"] = 0x67, ["numpad8"] = 0x68, ["numpad9"] = 0x69,
+        ["semicolonkey"] = 0xBA, [";"] = 0xBA,
+        ["equalskey"] = 0xBB, ["equals"] = 0xBB, ["oemplus"] = 0xBB, ["="] = 0xBB,
+        ["commakey"] = 0xBC, [","] = 0xBC,
+        ["minuskey"] = 0xBD, ["oemminus"] = 0xBD, ["-"] = 0xBD,
+        ["periodkey"] = 0xBE, ["."] = 0xBE,
+        ["slashkey"] = 0xBF, ["/"] = 0xBF,
+        ["backtickkey"] = 0xC0, ["`"] = 0xC0,
+        ["leftbracketkey"] = 0xDB, ["["] = 0xDB,
+        ["backslashkey"] = 0xDC, ["\\"] = 0xDC,
+        ["rightbracketkey"] = 0xDD, ["]"] = 0xDD,
+        ["quotekey"] = 0xDE, ["'"] = 0xDE,
+        ["oem8"] = 0xDF, ["intlbackslashkey"] = 0xE2,
+        ["browserback"] = 0xA6, ["browserforward"] = 0xA7, ["browserrefresh"] = 0xA8,
+        ["browserstop"] = 0xA9, ["browsersearch"] = 0xAA, ["browserfavorites"] = 0xAB, ["browserhome"] = 0xAC,
+        ["volumemute"] = 0xAD, ["volumedown"] = 0xAE, ["volumeup"] = 0xAF,
+        ["medianexttrack"] = 0xB0, ["mediaprevioustrack"] = 0xB1, ["mediastop"] = 0xB2,
+        ["mediaplaypause"] = 0xB3, ["launchmail"] = 0xB4, ["selectmedia"] = 0xB5,
+        ["launchapplication1"] = 0xB6, ["launchapplication2"] = 0xB7,
         ["tab"] = 0x09, ["enter"] = 0x0D, ["return"] = 0x0D, ["esc"] = 0x1B, ["escape"] = 0x1B, ["space"] = 0x20,
         ["backspace"] = 0x08, ["delete"] = 0x2E, ["del"] = 0x2E, ["insert"] = 0x2D, ["home"] = 0x24, ["end"] = 0x23,
         ["pageup"] = 0x21, ["pgup"] = 0x21, ["pagedown"] = 0x22, ["pgdn"] = 0x22,
@@ -2855,12 +3074,19 @@ public sealed class MainForm : Form
                 keys.Add((byte)char.ToUpperInvariant(c));
             else if ((c == 'F' || c == 'f') && int.TryParse(part.Substring(1), out int n) && n >= 1 && n <= 24)
                 keys.Add((byte)(0x6F + n));
-            else { error = $"Don't recognise “{part}”. Try Ctrl, Shift, Alt, Win, a letter, a number or F1–F24."; return false; }
+            else if (part.StartsWith("VK_", StringComparison.OrdinalIgnoreCase) &&
+                     byte.TryParse(part.AsSpan(3), System.Globalization.NumberStyles.HexNumber,
+                         System.Globalization.CultureInfo.InvariantCulture, out byte genericVk) &&
+                     genericVk is > 0 and < 0xFF)
+                keys.Add(genericVk);
+            else { error = $"Don't recognise “{part}”. Try Ctrl, Shift, Alt, Win, a letter, a number, F1–F24, MinusKey or VK_XX."; return false; }
         }
         return true;
     }
 
-    static uint ExtendedFlag(byte vk) => (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x5B ? 1u : 0u;
+    static uint ExtendedFlag(byte vk) =>
+        (vk >= 0x21 && vk <= 0x28) || vk is 0x2C or 0x2D or 0x2E or 0x5B or 0x5C or 0x5D or 0x6F or 0x90 ||
+        vk is >= 0xA6 and <= 0xB7 ? 1u : 0u;
 
     void SendShortcut(List<byte> keys)
     {
@@ -3120,25 +3346,101 @@ public sealed class MainForm : Form
     string AppBaseDoubleTapBinding(string source, AppBindingProfile? profile) =>
         profile != null && profile.DoubleTapBindings.TryGetValue(source, out var appOver) ? appOver : BaseDoubleTapBinding(source);
 
-    AppBindingProfile? AppProfileFor(string? processName)
-    {
-        if (runningAppProfileKeys.Count > 0) return runningAppProfile;
-        AppBindingProfile? focused = processName != null && appProfiles.TryGetValue(processName, out var profile)
-            ? profile
-            : null;
-        return focused;
-    }
+    string BaseTripleTapBinding(string source) =>
+        tripleTapBindings.TryGetValue(source, out var v) ? v : "Unassigned";
 
-    string ResolveDoubleTapBinding(string source, string? processName)
+    string AppBaseTripleTapBinding(string source, AppBindingProfile? profile) =>
+        profile != null && profile.TripleTapBindings.TryGetValue(source, out var appOver) ? appOver : BaseTripleTapBinding(source);
+
+    string BaseGestureBinding(string source, int gestureIndex) => gestureIndex switch
     {
-        var profile = AppProfileFor(processName);
+        0 => BaseBinding(source),
+        1 => BaseDoubleTapBinding(source),
+        2 => BaseTripleTapBinding(source),
+        _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+    };
+
+    AppBindingProfile? FocusedAppProfileFor(string? processName) =>
+        processName != null && appProfiles.TryGetValue(processName, out var profile) ? profile : null;
+
+    AppBindingProfile? RunningAppProfileFor() =>
+        runningAppProfileKeys.Count > 0 ? runningAppProfile : null;
+
+    string ResolveLayerBinding(string source, string? processName, int gestureIndex)
+    {
+        var focusedProfile = FocusedAppProfileFor(processName);
+        var runningProfile = RunningAppProfileFor();
+        var globalBase = gestureIndex switch
+        {
+            0 => bindings,
+            1 => doubleTapBindings,
+            2 => tripleTapBindings,
+            _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+        };
+        var globalShift = gestureIndex switch
+        {
+            0 => shiftBindings,
+            1 => shiftDoubleTapBindings,
+            2 => shiftTripleTapBindings,
+            _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+        };
+
+        string GlobalBase() => globalBase.TryGetValue(source, out var value)
+            ? value
+            : gestureIndex == 0 ? DefaultMappings.GetValueOrDefault(source, "Unassigned") : "Unassigned";
+
+        string ProfileBase(AppBindingProfile profile)
+        {
+            var profileBase = gestureIndex switch
+            {
+                0 => profile.Bindings,
+                1 => profile.DoubleTapBindings,
+                2 => profile.TripleTapBindings,
+                _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+            };
+            return profileBase.TryGetValue(source, out var value) ? value : GlobalBase();
+        }
+
+        string? ProfileShift(AppBindingProfile? profile)
+        {
+            if (profile == null) return null;
+            var profileShift = gestureIndex switch
+            {
+                0 => profile.ShiftBindings,
+                1 => profile.ShiftDoubleTapBindings,
+                2 => profile.ShiftTripleTapBindings,
+                _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+            };
+            if (!profileShift.TryGetValue(source, out var value)) return null;
+            return value == AppBaseLayer ? ProfileBase(profile) : value;
+        }
+
         if (shiftHolders.Count > 0)
         {
-            if (profile != null && profile.ShiftDoubleTapBindings.TryGetValue(source, out var appOver))
-                return appOver == AppBaseLayer ? AppBaseDoubleTapBinding(source, profile) : appOver;
-            if (shiftDoubleTapBindings.TryGetValue(source, out var globalOver)) return globalOver;
+            string? focusedShift = ProfileShift(focusedProfile);
+            if (focusedShift != null) return focusedShift;
+            string? runningShift = ProfileShift(runningProfile);
+            if (runningShift != null) return runningShift;
+            if (globalShift.TryGetValue(source, out var globalOver)) return globalOver;
         }
-        return AppBaseDoubleTapBinding(source, profile);
+
+        if (focusedProfile != null && (gestureIndex switch
+                {
+                    0 => focusedProfile.Bindings,
+                    1 => focusedProfile.DoubleTapBindings,
+                    2 => focusedProfile.TripleTapBindings,
+                    _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+                }).ContainsKey(source))
+            return ProfileBase(focusedProfile);
+        if (runningProfile != null && (gestureIndex switch
+                {
+                    0 => runningProfile.Bindings,
+                    1 => runningProfile.DoubleTapBindings,
+                    2 => runningProfile.TripleTapBindings,
+                    _ => throw new ArgumentOutOfRangeException(nameof(gestureIndex))
+                }).ContainsKey(source))
+            return ProfileBase(runningProfile);
+        return GlobalBase();
     }
 
     string? ForegroundProcessName()
@@ -3224,12 +3526,16 @@ public sealed class MainForm : Form
         yield return shiftBindings;
         yield return doubleTapBindings;
         yield return shiftDoubleTapBindings;
+        yield return tripleTapBindings;
+        yield return shiftTripleTapBindings;
         foreach (var profile in appProfiles.Values)
         {
             yield return profile.Bindings;
             yield return profile.ShiftBindings;
             yield return profile.DoubleTapBindings;
             yield return profile.ShiftDoubleTapBindings;
+            yield return profile.TripleTapBindings;
+            yield return profile.ShiftTripleTapBindings;
         }
     }
 
@@ -3317,6 +3623,8 @@ public sealed class MainForm : Form
                 ShiftBindings = shiftBindings,
                 DoubleTapBindings = doubleTapBindings,
                 ShiftDoubleTapBindings = shiftDoubleTapBindings,
+                TripleTapBindings = tripleTapBindings,
+                ShiftTripleTapBindings = shiftTripleTapBindings,
                 AppProfiles = appProfiles,
                 CustomActions = customActions,
                 PointerSpeedPercent = configuredPointerSpeed,
@@ -3342,6 +3650,8 @@ public sealed class MainForm : Form
             if (c?.ShiftBindings != null) foreach (var x in c.ShiftBindings) shiftBindings[x.Key] = x.Value;
             if (c?.DoubleTapBindings != null) foreach (var x in c.DoubleTapBindings) doubleTapBindings[x.Key] = x.Value;
             if (c?.ShiftDoubleTapBindings != null) foreach (var x in c.ShiftDoubleTapBindings) shiftDoubleTapBindings[x.Key] = x.Value;
+            if (c?.TripleTapBindings != null) foreach (var x in c.TripleTapBindings) tripleTapBindings[x.Key] = x.Value;
+            if (c?.ShiftTripleTapBindings != null) foreach (var x in c.ShiftTripleTapBindings) shiftTripleTapBindings[x.Key] = x.Value;
             if (c?.AppProfiles != null)
             {
                 foreach (var entry in c.AppProfiles)
@@ -3352,6 +3662,8 @@ public sealed class MainForm : Form
                     CopyBindings(entry.Value.ShiftBindings, profile.ShiftBindings);
                     CopyBindings(entry.Value.DoubleTapBindings, profile.DoubleTapBindings);
                     CopyBindings(entry.Value.ShiftDoubleTapBindings, profile.ShiftDoubleTapBindings);
+                    CopyBindings(entry.Value.TripleTapBindings, profile.TripleTapBindings);
+                    CopyBindings(entry.Value.ShiftTripleTapBindings, profile.ShiftTripleTapBindings);
                     profile.ActivationCondition = entry.Value.ActivationCondition;
                     appProfiles[entry.Key] = profile;
                 }
@@ -3371,8 +3683,20 @@ public sealed class MainForm : Form
     }
 }
 
-sealed record ButtonPress(string ActionName, string? DoubleTapActionName, bool IsDoubleTap, bool IsImmediate);
-sealed record PendingTap(string ActionName, string DoubleTapActionName, bool SingleActionAlreadyExecuted, System.Windows.Forms.Timer Timer);
+sealed record ButtonPress(
+    string ActionName,
+    string DoubleTapActionName,
+    string TripleTapActionName,
+    int TapCount,
+    bool IsImmediate,
+    bool SingleActionAlreadyExecuted);
+sealed record PendingTap(
+    string ActionName,
+    string DoubleTapActionName,
+    string TripleTapActionName,
+    int TapCount,
+    bool SingleActionAlreadyExecuted,
+    System.Windows.Forms.Timer Timer);
 
 [StructLayout(LayoutKind.Sequential)]
 struct NativePropertyKey(Guid formatId, uint propertyId)
@@ -3445,6 +3769,8 @@ public sealed class Config
     public Dictionary<string, string> ShiftBindings { get; set; } = new();   // absent in older configs: loads empty
     public Dictionary<string, string> DoubleTapBindings { get; set; } = new();
     public Dictionary<string, string> ShiftDoubleTapBindings { get; set; } = new();
+    public Dictionary<string, string> TripleTapBindings { get; set; } = new();
+    public Dictionary<string, string> ShiftTripleTapBindings { get; set; } = new();
     public Dictionary<string, AppBindingProfile> AppProfiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<CustomAction> CustomActions { get; set; } = new();
     public int? PointerSpeedPercent { get; set; }
@@ -3458,6 +3784,8 @@ public sealed class AppBindingProfile
     public Dictionary<string, string> ShiftBindings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> DoubleTapBindings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> ShiftDoubleTapBindings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> TripleTapBindings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> ShiftTripleTapBindings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public AppProfileActivationCondition ActivationCondition { get; set; }
 }
 
