@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 set "PROJECT=src\ErgoControl\ErgoControl.csproj"
-set "OUTPUT=src\ErgoControl\bin\Release\net8.0-windows\ErgoControl.exe"
+set "OUTPUT=build\bin\Release\net8.0-windows\ErgoControl.exe"
 
 where dotnet >nul 2>nul
 if errorlevel 1 goto NoDotnet

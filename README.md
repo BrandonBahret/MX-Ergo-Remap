@@ -1,6 +1,12 @@
 # MX-Ergo-Remap
 MX-Ergo-Remap is a Windows companion for the Logitech MX Ergo trackball. It replaces the standard button assignments with configurable actions, including multi-tap gestures and app-specific layers.
 
+## Screenshots
+
+![Button mapping screen](assets/main-page.png)
+
+![Custom action and action library screen](assets/create-action.png)
+
 ## What it does
 
 - **Remap buttons:** Assign built-in actions or custom keyboard shortcuts to mouse buttons, wheel tilt, and other controls. Single, double-, and triple-tap actions are supported.
@@ -18,7 +24,7 @@ Requires Windows and the .NET 8 SDK. Connect an MX Ergo through a compatible Log
 dotnet build src\ErgoControl\ErgoControl.csproj -c Release
 ```
 
-Or run `build.bat` from the repository root. The executable is written under `src\ErgoControl\bin\Release\net8.0-windows`.
+Or run `build.bat` from the repository root. Build output and intermediate files are kept under `build/`; the executable is written to `build\bin\Release\net8.0-windows`.
 
 ## Repository layout
 
