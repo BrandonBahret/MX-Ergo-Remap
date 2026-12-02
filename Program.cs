@@ -47,6 +47,9 @@ public sealed class MainForm : Form
     // Synthetic mouse targets held on behalf of each physical source, plus how many sources hold each target.
     readonly Dictionary<string, string> activeMouseTargets = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, int> heldTargetCounts = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, List<byte>> activeShortcutHolds = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, List<byte>> toggledShortcutHolds = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<byte, int> heldShortcutKeyCounts = new();
     readonly Dictionary<string, System.Windows.Forms.Timer> pendingLeftClicks = new(StringComparer.OrdinalIgnoreCase);
     bool allowExit;
     bool editingShift;                       // which layer the Buttons screen is editing
@@ -143,6 +146,7 @@ public sealed class MainForm : Form
     TextField nameField = null!, shortcutField = null!, commandField = null!;
     BufferedTable shortcutEntry = null!;
     Segmented layerSeg = null!;
+    Segmented shortcutBehaviorChoice = null!;
     ChoiceCards typeChoice = null!;
     KeyCaps keyCaps = null!;
     BufferedTable shortcutBlock = null!;
@@ -159,11 +163,14 @@ public sealed class MainForm : Form
     Btn saveActionButton = null!, cancelActionButton = null!, recordShortcutButton = null!;
     string? editingActionName;
     bool recordingShortcut;
+    readonly HashSet<Keys> pressedShortcutModifiers = new();
+    readonly HashSet<string> recordedShortcutModifiers = new(StringComparer.OrdinalIgnoreCase);
 
     public MainForm()
     {
         UI.Scale = DeviceDpi / 96f;
         AutoScaleMode = AutoScaleMode.None;
+        KeyPreview = true;
         Text = "MX Ergo Control";
         MinimumSize = new Size(UI.Px(1100), UI.Px(720));
         MaximumSize = new Size(UI.Px(1600), UI.Px(1000));
@@ -318,8 +325,26 @@ public sealed class MainForm : Form
         catch { }
     }
 
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (recordingShortcut) CaptureShortcutKey(e);
+        base.OnKeyDown(e);
+    }
+
+    protected override void OnKeyUp(KeyEventArgs e)
+    {
+        if (recordingShortcut) CaptureShortcutModifierKeyUp(e);
+        base.OnKeyUp(e);
+    }
+
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (recordingShortcut && msg.Msg is (0x0100 or 0x0104))
+        {
+            var keyEvent = new KeyEventArgs(keyData);
+            CaptureShortcutKey(keyEvent);
+            if (keyEvent.Handled) return true;
+        }
         if (keyData == Keys.Escape && appProfilesOpen)
         {
             ShowScreen(currentScreen);
@@ -1899,6 +1924,8 @@ public sealed class MainForm : Form
         recordShortcutButton = new Btn("Record", BtnKind.Secondary) { AutoFit = false, Width = UI.Px(82) };
         recordShortcutButton.Click += (_, _) =>
         {
+            pressedShortcutModifiers.Clear();
+            recordedShortcutModifiers.Clear();
             recordingShortcut = true;
             recordShortcutButton.Text = "Listening";
             shortcutField.FocusInput();
@@ -1916,8 +1943,15 @@ public sealed class MainForm : Form
         shortcutEntry.Controls.Add(recordShortcutButton, 1, 0);
 
         keyCaps = new KeyCaps();
-        shortcutBlock = new BufferedTable { Dock = DockStyle.Top, ColumnCount = 1, BackColor = UI.Surface, Height = UI.Px(88) };
+        shortcutBehaviorChoice = new Segmented
+        {
+            Items = new[] { "Send once", "Hold", "Toggle hold" },
+            Dock = DockStyle.Fill
+        };
+        shortcutBehaviorChoice.SelectedIndexChanged += (_, _) => UpdateNewActionForm();
+        shortcutBlock = new BufferedTable { Dock = DockStyle.Top, ColumnCount = 1, BackColor = UI.Surface, Height = UI.Px(132) };
         shortcutBlock.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        AddRow(shortcutBlock, shortcutBehaviorChoice, 36, new Padding(0, 0, 0, UI.Px(8)));
         AddRow(shortcutBlock, shortcutEntry, 44, new Padding(0, 0, 0, UI.Px(8)));
         AddRow(shortcutBlock, keyCaps, 36);
 
@@ -1926,7 +1960,7 @@ public sealed class MainForm : Form
 
         swap.Controls.Add(commandField);
         swap.Controls.Add(shortcutBlock);
-        AddRow(t, swap, 90);
+        AddRow(t, swap, 136);
 
         note = new TextLabel("", 9f, false, UI.TextDim) { Wrap = true, AutoFit = false };
         AddRow(t, note, 52, new Padding(0, UI.Px(6), 0, 0));
@@ -1993,6 +2027,7 @@ public sealed class MainForm : Form
         libraryList.DeleteClicked += row =>
         {
             if (row.Tag is not string name) return;
+            ReleaseToggledShortcutHold(name);
             customActions.RemoveAll(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             foreach (var map in AllBindingMaps())
                 foreach (var key in map.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList())
@@ -2040,7 +2075,7 @@ public sealed class MainForm : Form
         {
             note.ForeColor = UI.TextDim;
             note.Text = shortcut
-                ? "Click Record and press the keys, or type a combination like Ctrl + Shift + S. Windows-key shortcuts have to be typed."
+                ? "Click Record or type a combination (Win keys must be typed). " + ShortcutBehaviorNote(shortcutBehaviorChoice.SelectedIndex)
                 : "Runs hidden in Windows PowerShell each time the button is pressed. Only use commands you trust.";
         }
     }
@@ -2057,10 +2092,13 @@ public sealed class MainForm : Form
             ShowNote("Shortcut recording cancelled.", UI.TextDim);
             return;
         }
-        if (e.KeyCode is Keys.ControlKey or Keys.LControlKey or Keys.RControlKey or
-            Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey or
-            Keys.Menu or Keys.LMenu or Keys.RMenu)
+        if (ShortcutModifierName(e.KeyCode) is { } modifier)
+        {
+            pressedShortcutModifiers.Add(e.KeyCode);
+            recordedShortcutModifiers.Add(modifier);
+            ShowNote("Modifier held. Press another key, or release it to record the modifier alone.", UI.TextDim);
             return;
+        }
         if (e.KeyCode is Keys.Back or Keys.Delete)
         {
             shortcutField.Value = "";
@@ -2077,14 +2115,37 @@ public sealed class MainForm : Form
         }
 
         var parts = new List<string>();
-        if (e.Control) parts.Add("Ctrl");
-        if (e.Alt) parts.Add("Alt");
-        if (e.Shift) parts.Add("Shift");
+        if (pressedShortcutModifiers.Any(key => ShortcutModifierName(key) == "Ctrl") || e.Control) parts.Add("Ctrl");
+        if (pressedShortcutModifiers.Any(key => ShortcutModifierName(key) == "Alt") || e.Alt) parts.Add("Alt");
+        if (pressedShortcutModifiers.Any(key => ShortcutModifierName(key) == "Shift") || e.Shift) parts.Add("Shift");
         parts.Add(key);
         shortcutField.Value = string.Join(" + ", parts);
         StopShortcutRecording();
         ShowNote($"Recorded {shortcutField.Value}.", UI.Good);
     }
+
+    void CaptureShortcutModifierKeyUp(KeyEventArgs e)
+    {
+        if (ShortcutModifierName(e.KeyCode) == null) return;
+
+        pressedShortcutModifiers.Remove(e.KeyCode);
+        if (pressedShortcutModifiers.Count > 0 || recordedShortcutModifiers.Count == 0) return;
+
+        var parts = new[] { "Ctrl", "Alt", "Shift" }
+            .Where(recordedShortcutModifiers.Contains)
+            .ToList();
+        shortcutField.Value = string.Join(" + ", parts);
+        StopShortcutRecording();
+        ShowNote($"Recorded {shortcutField.Value}.", UI.Good);
+    }
+
+    static string? ShortcutModifierName(Keys key) => key switch
+    {
+        Keys.ControlKey or Keys.LControlKey or Keys.RControlKey => "Ctrl",
+        Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey => "Shift",
+        Keys.Menu or Keys.LMenu or Keys.RMenu => "Alt",
+        _ => null
+    };
 
     static string? ShortcutKeyName(Keys key)
     {
@@ -2118,6 +2179,8 @@ public sealed class MainForm : Form
     void StopShortcutRecording()
     {
         recordingShortcut = false;
+        pressedShortcutModifiers.Clear();
+        recordedShortcutModifiers.Clear();
         if (recordShortcutButton != null) recordShortcutButton.Text = "Record";
     }
 
@@ -2130,6 +2193,9 @@ public sealed class MainForm : Form
         nameField.Value = action.Name;
         typeChoice.SelectedIndex = action.Type == 3 ? 1 : 0;
         shortcutField.Value = action.Type == 2 ? action.Shortcut ?? "" : "";
+        shortcutBehaviorChoice.SelectedIndex = Enum.IsDefined(typeof(ShortcutBehavior), action.KeyBehavior)
+            ? (int)action.KeyBehavior
+            : 0;
         commandField.Value = action.Type == 3 ? action.PowerShellCommand ?? "" : "";
         StopShortcutRecording();
         UpdateNewActionForm();
@@ -2146,6 +2212,7 @@ public sealed class MainForm : Form
         editingActionName = null;
         nameField.Value = "";
         shortcutField.Value = "";
+        shortcutBehaviorChoice.SelectedIndex = 0;
         commandField.Value = "";
         typeChoice.SelectedIndex = 0;
         UpdateNewActionForm();
@@ -2167,6 +2234,13 @@ public sealed class MainForm : Form
         note.Text = text;
         note.ForeColor = color;
     }
+
+    static string ShortcutBehaviorNote(int selectedIndex) => selectedIndex switch
+    {
+        1 => "Hold stays down while the assigned button is held. Wheel inputs send once.",
+        2 => "Toggle hold stays down until this action is triggered again. Wheel inputs toggle normally.",
+        _ => "Sends and releases the combination once."
+    };
 
     void SaveCustomAction()
     {
@@ -2210,8 +2284,14 @@ public sealed class MainForm : Form
                 foreach (var binding in map.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
                     map[binding.Key] = name;
         }
+        if (previousName != null) ReleaseToggledShortcutHold(previousName);
         customActions.RemoveAll(a => a.Name.Equals(previousName ?? name, StringComparison.OrdinalIgnoreCase));
-        customActions.Add(new CustomAction(name, type, null, key, command));
+        customActions.Add(new CustomAction(name, type, null, key, command)
+        {
+            KeyBehavior = isShortcut && Enum.IsDefined(typeof(ShortcutBehavior), shortcutBehaviorChoice.SelectedIndex)
+                ? (ShortcutBehavior)shortcutBehaviorChoice.SelectedIndex
+                : ShortcutBehavior.SendOnce
+        });
         SaveConfig();
 
         // Back to a blank editor, show the result in the library, and offer the next step.
@@ -2399,7 +2479,9 @@ public sealed class MainForm : Form
     bool IsHoldAction(string actionName)
     {
         var def = GetActionMap().GetValueOrDefault(actionName);
-        return def?.CustomType == 0 || actionName is "Left button (hold)" or "Right button (hold)" or "Middle button (hold)";
+        return def?.CustomType == 0 ||
+               (def?.Kind == "Keyboard shortcut" && def.KeyBehavior != ShortcutBehavior.SendOnce) ||
+               actionName is "Left button (hold)" or "Right button (hold)" or "Middle button (hold)";
     }
 
     void SchedulePendingTap(string source, string actionName, string doubleTapAction, bool singleActionAlreadyExecuted)
@@ -2430,8 +2512,20 @@ public sealed class MainForm : Form
         if (def.Kind == "Keyboard shortcut")
         {
             const string prefix = "Keyboard shortcut · ";
-            string text = def.Detail.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? def.Detail.Substring(prefix.Length) : def.Detail;
-            if (TryParseShortcut(text, out var keys, out _)) SendShortcut(keys);
+            string text = def.Shortcut ?? (def.Detail.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? def.Detail.Substring(prefix.Length) : def.Detail);
+            if (!TryParseShortcut(text, out var keys, out _)) return;
+            switch (def.KeyBehavior)
+            {
+                case ShortcutBehavior.Hold when allowHold:
+                    BeginShortcutHold(source, keys);
+                    break;
+                case ShortcutBehavior.ToggleHold:
+                    ToggleShortcutHold(actionName, keys);
+                    break;
+                default:
+                    SendShortcutOnce(keys);
+                    break;
+            }
             return;
         }
 
@@ -2683,6 +2777,7 @@ public sealed class MainForm : Form
     void ReleaseSource(string source)
     {
         if (shiftHolders.Remove(source) && shiftHolders.Count == 0) SetStatus("Shift layer released.");
+        ReleaseShortcutHold(source);
         if (pendingLeftClicks.Remove(source, out var pendingClick))
         {
             pendingClick.Stop();
@@ -2704,8 +2799,16 @@ public sealed class MainForm : Form
     void ReleaseAllHeldTargets()
     {
         var targets = heldTargetCounts.Keys.ToList();
+        var shortcutKeys = activeShortcutHolds.Values
+            .Concat(toggledShortcutHolds.Values)
+            .SelectMany(keys => keys)
+            .Distinct()
+            .ToList();
         activeMouseTargets.Clear();
         heldTargetCounts.Clear();
+        activeShortcutHolds.Clear();
+        toggledShortcutHolds.Clear();
+        heldShortcutKeyCounts.Clear();
         shiftHolders.Clear();
         buttonPresses.Clear();
         foreach (var timer in pendingLeftClicks.Values)
@@ -2722,6 +2825,7 @@ public sealed class MainForm : Form
         pendingTaps.Clear();
         wheelAccum = 0; wheelInject = 0;
         foreach (var target in targets) SendMouseTarget(target, false);
+        if (shortcutKeys.Count > 0) SendKeyChanges(shortcutKeys, down: false);
     }
 
     // ── keyboard shortcuts ───────────────────────────────────────────────────────────────────
@@ -2758,11 +2862,138 @@ public sealed class MainForm : Form
 
     static uint ExtendedFlag(byte vk) => (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x5B ? 1u : 0u;
 
-    static void SendShortcut(List<byte> keys)
+    void SendShortcut(List<byte> keys)
     {
-        foreach (var k in keys) keybd_event(k, 0, ExtendedFlag(k), UIntPtr.Zero);
-        for (int i = keys.Count - 1; i >= 0; i--) keybd_event(keys[i], 0, ExtendedFlag(keys[i]) | 2u, UIntPtr.Zero);
+        var inputs = new NativeInput[keys.Count * 2];
+        for (int i = 0; i < keys.Count; i++)
+        {
+            inputs[i] = CreateKeyboardInput(keys[i], ExtendedFlag(keys[i]));
+            int releaseIndex = keys.Count + keys.Count - i - 1;
+            inputs[releaseIndex] = CreateKeyboardInput(keys[i], ExtendedFlag(keys[i]) | 2u);
+        }
+
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
+        if (sent == inputs.Length) return;
+
+        var releases = keys.AsEnumerable().Reverse()
+            .Select(key => CreateKeyboardInput(key, ExtendedFlag(key) | 2u))
+            .ToArray();
+        if (releases.Length > 0) SendInput((uint)releases.Length, releases, Marshal.SizeOf<NativeInput>());
+        SetStatus("Windows could not send the keyboard shortcut.");
     }
+
+    void SendShortcutOnce(List<byte> keys)
+    {
+        if (heldShortcutKeyCounts.Count == 0)
+        {
+            SendShortcut(keys);
+            return;
+        }
+
+        var pressedKeys = keys.Distinct().ToList();
+        if (AcquireShortcutKeys(pressedKeys))
+            ReleaseShortcutKeys(pressedKeys);
+    }
+
+    void BeginShortcutHold(string source, List<byte> keys)
+    {
+        if (activeShortcutHolds.ContainsKey(source)) return;
+        var heldKeys = keys.Distinct().ToList();
+        if (AcquireShortcutKeys(heldKeys))
+            activeShortcutHolds[source] = heldKeys;
+    }
+
+    void ToggleShortcutHold(string actionName, List<byte> keys)
+    {
+        if (toggledShortcutHolds.Remove(actionName, out var heldKeys))
+        {
+            ReleaseShortcutKeys(heldKeys);
+            return;
+        }
+
+        heldKeys = keys.Distinct().ToList();
+        if (AcquireShortcutKeys(heldKeys))
+            toggledShortcutHolds[actionName] = heldKeys;
+    }
+
+    void ReleaseToggledShortcutHold(string actionName)
+    {
+        if (toggledShortcutHolds.Remove(actionName, out var heldKeys))
+            ReleaseShortcutKeys(heldKeys);
+    }
+
+    void ReleaseShortcutHold(string source)
+    {
+        if (activeShortcutHolds.Remove(source, out var heldKeys))
+            ReleaseShortcutKeys(heldKeys);
+    }
+
+    bool AcquireShortcutKeys(List<byte> keys)
+    {
+        var newKeys = keys.Where(key => !heldShortcutKeyCounts.ContainsKey(key)).ToList();
+        if (newKeys.Count > 0 && !SendKeyChanges(newKeys, down: true))
+            return false;
+
+        foreach (byte key in keys)
+            heldShortcutKeyCounts[key] = heldShortcutKeyCounts.GetValueOrDefault(key) + 1;
+        return true;
+    }
+
+    void ReleaseShortcutKeys(List<byte> keys)
+    {
+        var releasedKeys = new List<byte>();
+        foreach (byte key in keys)
+        {
+            int count = heldShortcutKeyCounts.GetValueOrDefault(key) - 1;
+            if (count <= 0)
+            {
+                heldShortcutKeyCounts.Remove(key);
+                releasedKeys.Add(key);
+            }
+            else heldShortcutKeyCounts[key] = count;
+        }
+
+        if (releasedKeys.Count > 0) SendKeyChanges(releasedKeys, down: false);
+    }
+
+    bool SendKeyChanges(List<byte> keys, bool down)
+    {
+        var orderedKeys = down ? keys.ToArray() : keys.AsEnumerable().Reverse().ToArray();
+        var inputs = orderedKeys
+            .Select(key => CreateKeyboardInput(key, ExtendedFlag(key) | (down ? 0u : 2u)))
+            .ToArray();
+        if (inputs.Length == 0) return true;
+
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
+        if (sent == inputs.Length) return true;
+
+        if (down && sent > 0)
+        {
+            var releases = orderedKeys.Take((int)sent).Reverse()
+                .Select(key => CreateKeyboardInput(key, ExtendedFlag(key) | 2u))
+                .ToArray();
+            SendInput((uint)releases.Length, releases, Marshal.SizeOf<NativeInput>());
+        }
+        else if (!down && sent < inputs.Length)
+        {
+            var retries = orderedKeys.Skip((int)sent)
+                .Select(key => CreateKeyboardInput(key, ExtendedFlag(key) | 2u))
+                .ToArray();
+            if (retries.Length > 0) SendInput((uint)retries.Length, retries, Marshal.SizeOf<NativeInput>());
+        }
+
+        SetStatus("Windows could not update the held keyboard shortcut.");
+        return false;
+    }
+
+    static NativeInput CreateKeyboardInput(byte key, uint flags) => new()
+    {
+        Type = 1,
+        Data = new NativeInputUnion
+        {
+            Keyboard = new NativeKeyboardInput { VirtualKey = key, Flags = flags }
+        }
+    };
 
     static readonly Dictionary<string, byte> SystemKeys = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -2851,6 +3082,17 @@ public sealed class MainForm : Form
     struct NativeInputUnion
     {
         [FieldOffset(0)] public NativeMouseInput Mouse;
+        [FieldOffset(0)] public NativeKeyboardInput Keyboard;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct NativeKeyboardInput
+    {
+        public ushort VirtualKey;
+        public ushort ScanCode;
+        public uint Flags;
+        public uint Time;
+        public UIntPtr ExtraInfo;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -3048,7 +3290,7 @@ public sealed class MainForm : Form
         // Windows
         Add("Clipboard history", "Windows", "Keyboard shortcut", "Win + V");
         Add("Close window", "Windows", "Keyboard shortcut", "Alt + F4");
-        Add("Lock PC", "Windows", "Keyboard shortcut", "Win + L");
+        Add("Lock PC", "Windows", "PowerShell", "Lock workstation", "rundll32.exe user32.dll,LockWorkStation");
         Add("Open Run", "Windows", "Keyboard shortcut", "Win + R");
         Add("Show desktop", "Windows", "Keyboard shortcut", "Win + D");
         Add("Switch app", "Windows", "Keyboard shortcut", "Alt + Tab");
@@ -3060,7 +3302,8 @@ public sealed class MainForm : Form
         Add("Unassigned", "Utility", "Utility", "Do nothing");
     }
 
-    void Add(string name, string category, string kind, string detail) => actions[name] = new ActionDef(name, category, kind, detail, null, null);
+    void Add(string name, string category, string kind, string detail, string? command = null) =>
+        actions[name] = new ActionDef(name, category, kind, detail, null, null, command);
 
     // ── persistence ──────────────────────────────────────────────────────────────────────────
     bool SaveConfig()
@@ -3176,17 +3419,24 @@ interface IShellItemImageFactory
     int GetImage(NativeSize size, uint flags, out IntPtr bitmap);
 }
 
-public record ActionDef(string Name, string Category, string Kind, string Detail, int? CustomType, string? Target, string? Command = null);
+public enum ShortcutBehavior { SendOnce, Hold, ToggleHold }
+
+public record ActionDef(string Name, string Category, string Kind, string Detail, int? CustomType, string? Target, string? Command = null,
+    ShortcutBehavior KeyBehavior = ShortcutBehavior.SendOnce, string? Shortcut = null);
 
 public sealed class CustomAction
 {
     public string Name { get; set; } = ""; public int Type { get; set; } public string? MouseTarget { get; set; } public string? Shortcut { get; set; } public string? PowerShellCommand { get; set; }
+    public ShortcutBehavior KeyBehavior { get; set; } = ShortcutBehavior.SendOnce;
     public CustomAction() { }
     public CustomAction(string n, int t, string? m, string? k, string? command) { Name = n; Type = t; MouseTarget = m; Shortcut = k; PowerShellCommand = command; }
-    public string Description => Type == 2 ? "Keyboard shortcut · " + Shortcut : Type == 3 ? "PowerShell · " + PowerShellCommand : (Type == 0 ? "Hold native " : "Click native ") + MouseTarget;
+    public string Description => Type == 2
+        ? $"Keyboard shortcut · {Shortcut} · {KeyBehavior switch { ShortcutBehavior.Hold => "Hold", ShortcutBehavior.ToggleHold => "Toggle hold", _ => "Send once" }}"
+        : Type == 3 ? "PowerShell · " + PowerShellCommand : (Type == 0 ? "Hold native " : "Click native ") + MouseTarget;
     public ActionDef ToDef() => Type == 3
         ? new ActionDef(Name, "Custom actions", "PowerShell", Description, Type, null, PowerShellCommand)
-        : new ActionDef(Name, "Custom actions", Type == 2 ? "Keyboard shortcut" : "Mouse button", Description, Type, MouseTarget);
+        : new ActionDef(Name, "Custom actions", Type == 2 ? "Keyboard shortcut" : "Mouse button", Description, Type, MouseTarget,
+            KeyBehavior: KeyBehavior, Shortcut: Shortcut);
 }
 
 public sealed class Config
