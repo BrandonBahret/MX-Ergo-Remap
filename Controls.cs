@@ -158,47 +158,47 @@ internal sealed class Heading : Surface
 internal sealed class FooterBar : Surface
 {
     string message = "";
+    int? percentage;
+    bool connected, charging;
+    readonly ToolTip toolTip = new();
+
+    public FooterBar() => UpdateToolTip();
+
     public string Message { get => message; set { message = value; Invalidate(); } }
+
+    public void SetConnected(bool value)
+    {
+        connected = value;
+        if (!value) { percentage = null; charging = false; }
+        UpdateToolTip();
+        Invalidate();
+    }
+
+    public void SetBatteryStatus(int? value, bool isCharging)
+    {
+        percentage = value is >= 0 and <= 100 ? value : null;
+        charging = isCharging;
+        UpdateToolTip();
+        Invalidate();
+    }
+
+    void UpdateToolTip()
+    {
+        string state = !connected ? "Not connected" : charging ? "Charging" : percentage.HasValue ? "On battery" : "Unavailable";
+        string level = connected && percentage.HasValue ? $"{percentage.Value}%" : "Unknown";
+        toolTip.SetToolTip(this, $"Battery: {level} · {state}");
+    }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.Clear(UI.Bg);
         using (var pen = new Pen(UI.Border)) g.DrawLine(pen, 0, 0, Width, 0);
-        UI.DrawText(g, message, UI.Fnt(9f), UI.TextFaint, new Rectangle(UI.Px(32), 1, Width - UI.Px(64), Height - 1));
-    }
-}
 
-internal sealed class BatteryIndicator : Surface
-{
-    int? percentage;
-    bool connected, charging;
-
-    public BatteryIndicator() => Height = UI.Px(56);
-
-    public void SetConnected(bool value)
-    {
-        connected = value;
-        if (!value) { percentage = null; charging = false; }
-        Invalidate();
-    }
-
-    public void SetBatteryStatus(int? value, bool isCharging)
-    {
-        if (value is >= 0 and <= 100) percentage = value;
-        charging = isCharging;
-        Invalidate();
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        Smooth(g);
-        g.Clear(Backdrop);
-
-        Color iconColor = !connected ? UI.TextFaint : charging ? UI.Good : UI.TextDim;
-        var body = new RectangleF(UI.Px(4), (Height - UI.Px(14)) / 2f, UI.Px(22), UI.Px(14));
-        using (var outline = new Pen(iconColor, UI.F(1.3f)))
+        Color iconColor = connected && charging ? UI.Good : UI.TextFaint;
+        float iconHeight = UI.Px(12), contentTop = 1f;
+        var body = new RectangleF(UI.Px(12), contentTop + (Height - contentTop - iconHeight) / 2f, UI.Px(18), iconHeight);
+        using (var outline = new Pen(iconColor, UI.F(1.1f)))
         using (var path = UI.RoundRect(body, UI.F(2)))
             g.DrawPath(outline, path);
 
@@ -206,24 +206,15 @@ internal sealed class BatteryIndicator : Surface
         if (connected && percentage is int level && level > 0)
         {
             var fill = new RectangleF(inner.X, inner.Y, inner.Width * level / 100f, inner.Height);
-            using var brush = new SolidBrush(charging ? UI.Good : UI.Accent);
+            using var brush = new SolidBrush(iconColor);
             g.FillRectangle(brush, fill);
         }
 
-        var terminal = new RectangleF(body.Right + UI.Px(1), body.Y + UI.Px(4), UI.Px(3), UI.Px(6));
+        var terminal = new RectangleF(body.Right + UI.Px(1), body.Y + UI.Px(3), UI.Px(2), UI.Px(6));
         using (var brush = new SolidBrush(iconColor))
             g.FillRectangle(brush, terminal);
 
-        int textX = UI.Px(36);
-        int textWidth = Math.Max(0, Width - textX - UI.Px(6));
-        string value = connected && percentage.HasValue ? $"{percentage.Value}%" : "--";
-        string state = !connected ? "Not connected" : charging ? "Charging" : percentage.HasValue ? "On battery" : "Unavailable";
-        UI.DrawText(g, "Battery", UI.Fnt(9f, true), UI.TextDim,
-            new Rectangle(textX, UI.Px(9), textWidth, UI.Px(17)));
-        UI.DrawText(g, value, UI.Fnt(9.5f, true), connected ? UI.Text : UI.TextFaint,
-            new Rectangle(textX, UI.Px(8), textWidth, UI.Px(17)), TextFormatFlags.Right);
-        UI.DrawText(g, state, UI.Fnt(8.5f), connected && charging ? UI.Good : UI.TextFaint,
-            new Rectangle(textX, UI.Px(27), textWidth, UI.Px(16)));
+        UI.DrawText(g, message, UI.Fnt(9f), UI.TextFaint, new Rectangle(UI.Px(52), 1, Width - UI.Px(84), Height - 1));
     }
 }
 
@@ -265,6 +256,7 @@ internal sealed class Btn : Surface
     public BtnKind Kind { get; set; }
     public Glyph? Icon { get; set; }
     public bool AutoFit { get; set; } = true;
+    public bool TextLeftAligned { get; set; }
 
     public Btn(string text, BtnKind kind = BtnKind.Secondary, Glyph? icon = null)
     {
@@ -326,7 +318,7 @@ internal sealed class Btn : Surface
         int iconSize = UI.Px(16), gap = UI.Px(8);
         int tw = string.IsNullOrEmpty(Text) ? 0 : UI.TextWidth(Text, Font);
         int total = tw + (Icon.HasValue ? iconSize + (tw > 0 ? gap : 0) : 0);
-        int x = (Width - total) / 2;
+        int x = TextLeftAligned ? UI.Px(12) : (Width - total) / 2;
         if (Icon.HasValue)
         {
             Icons.Draw(g, Icon.Value, new RectangleF(x, (Height - iconSize) / 2f, iconSize, iconSize), fg, UI.F(1.6f));
@@ -334,6 +326,66 @@ internal sealed class Btn : Surface
         }
         if (tw > 0) UI.DrawText(g, Text, Font, fg, new Rectangle(x, 0, tw + UI.Px(2), Height));
         DrawFocus(g, r, radius);
+    }
+}
+
+internal sealed class AppProfileButton : Surface
+{
+    bool hot;
+    bool selected;
+
+    public bool IsGlobal { get; }
+    public string? ProfileName { get; set; }
+    public bool Selected { get => selected; set { selected = value; Invalidate(); } }
+
+    public AppProfileButton(string name, Image? iconImage, bool isGlobal)
+    {
+        Text = name;
+        IconImage = iconImage;
+        IsGlobal = isGlobal;
+        Width = UI.Px(40);
+        Height = UI.Px(36);
+        Cursor = Cursors.Hand;
+        TabStop = true;
+        KeyActivates = true;
+        AccessibleName = name;
+        AccessibleRole = AccessibleRole.PushButton;
+    }
+
+    public Image? IconImage { get; }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hot = true; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = false; Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        Smooth(g);
+        g.Clear(Backdrop);
+
+        var bounds = new RectangleF(UI.Px(3), UI.Px(1), Width - UI.Px(6), Height - UI.Px(4));
+        if (selected)
+            UI.FillRound(g, UI.Mix(Backdrop, UI.Accent, .13f), bounds, UI.Px(7));
+        else if (hot)
+            UI.FillRound(g, UI.SurfaceHover, bounds, UI.Px(7));
+
+        int size = Math.Min(UI.Px(26), Height - UI.Px(8));
+        var iconBounds = new RectangleF((Width - size) / 2f, (Height - size) / 2f - UI.Px(1), size, size);
+        if (IsGlobal)
+            Icons.Draw(g, Glyph.Global, iconBounds, selected ? UI.Accent : (hot ? UI.Text : UI.TextDim), UI.F(1.7f));
+        else if (IconImage != null)
+            g.DrawImage(IconImage, Rectangle.Round(iconBounds));
+        else
+        {
+            UI.FillRound(g, UI.Mix(UI.Surface, UI.Accent, .22f), iconBounds, UI.Px(6));
+            string letter = string.IsNullOrWhiteSpace(Text) ? "?" : Text.Substring(0, 1).ToUpperInvariant();
+            UI.DrawText(g, letter, UI.Fnt(10f, true), selected ? UI.Accent : UI.TextDim,
+                Rectangle.Round(iconBounds), TextFormatFlags.HorizontalCenter);
+        }
+
+        if (selected)
+            UI.FillRound(g, UI.Accent, new RectangleF(UI.Px(8), Height - UI.Px(3), Width - UI.Px(16), UI.Px(2)), UI.Px(1));
+        DrawFocus(g, bounds, UI.Px(7));
     }
 }
 
@@ -861,6 +913,357 @@ internal sealed class ItemList : Surface
     }
 }
 
+// ───────────────────────────── app picker ─────────────────────────────
+
+internal enum AppRowKind { Header, App }
+
+internal sealed class AppRow
+{
+    public AppRowKind Kind;
+    public string Title = "";
+    public string Key = "";
+    public string? Tag;
+    public Color? TagColor;
+    public Bitmap? Icon;
+    public bool Checked;
+    public AppProfileActivationCondition ActivationCondition;
+    public int Count;
+}
+
+/// <summary>
+/// Owner-drawn app checklist with per-profile activation choices under category headers.
+/// </summary>
+internal sealed class AppList : Surface
+{
+    readonly List<AppRow> rows = new();
+    int[] tops = Array.Empty<int>();
+    int[] heights = Array.Empty<int>();
+    int contentH, scroll, hot = -1, cursor = -1, dragGrab;
+    bool dragging, barHot;
+
+    public string EmptyText { get; set; } = "No applications were found.";
+    public event Action<AppRow>? Toggled;
+    public event Action<AppRow>? ActivationChanged;
+
+    public AppList() { BackColor = UI.Surface; TabStop = true; }
+
+    int MaxScroll => Math.Max(0, contentH - Height);
+    int Gutter => MaxScroll > 0 ? UI.Px(12) : UI.Px(4);
+
+    public void SetRows(IEnumerable<AppRow> items, bool keepScroll = false)
+    {
+        rows.Clear();
+        rows.AddRange(items);
+        tops = new int[rows.Count];
+        heights = new int[rows.Count];
+        int y = UI.Px(4);
+        for (int i = 0; i < rows.Count; i++)
+        {
+            heights[i] = rows[i].Kind == AppRowKind.Header ? UI.Px(40) : UI.Px(64);
+            tops[i] = y;
+            y += heights[i];
+        }
+        contentH = y + UI.Px(6);
+        if (!keepScroll) scroll = 0;
+        scroll = UI.Clamp(scroll, 0, MaxScroll);
+        hot = -1;
+        cursor = -1;
+        Invalidate();
+    }
+
+    protected override void OnResize(EventArgs e) { base.OnResize(e); scroll = UI.Clamp(scroll, 0, MaxScroll); }
+
+    Rectangle Thumb()
+    {
+        if (MaxScroll <= 0) return Rectangle.Empty;
+        int track = Height - UI.Px(8);
+        int th = Math.Max(UI.Px(32), (int)((long)track * Height / contentH));
+        int y = UI.Px(4) + (int)((long)(track - th) * scroll / MaxScroll);
+        return new Rectangle(Width - UI.Px(8), y, UI.Px(4), th);
+    }
+
+    static void DrawFallbackIcon(Graphics g, string name, Rectangle r)
+    {
+        UI.FillRound(g, UI.Mix(UI.Surface, UI.Accent, .22f), r, UI.F(6));
+        string letter = string.IsNullOrWhiteSpace(name) ? "?" : name.Substring(0, 1).ToUpperInvariant();
+        UI.DrawText(g, letter, UI.Fnt(10f, true), UI.Accent, r, TextFormatFlags.HorizontalCenter);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; Smooth(g);
+        g.Clear(BackColor);
+
+        if (rows.Count == 0)
+        {
+            UI.DrawText(g, EmptyText, UI.Fnt(9.5f), UI.TextFaint,
+                new Rectangle(UI.Px(16), 0, Width - UI.Px(32), Height), TextFormatFlags.HorizontalCenter);
+            return;
+        }
+
+        int gutter = Gutter;
+        for (int i = 0; i < rows.Count; i++)
+        {
+            int top = tops[i] - scroll, h = heights[i];
+            if (top + h < 0 || top > Height) continue;
+            var row = rows[i];
+
+            if (row.Kind == AppRowKind.Header)
+            {
+                var hf = UI.Fnt(8f, true);
+                string title = row.Title.ToUpperInvariant();
+                var hr = new Rectangle(UI.Px(16), top + UI.Px(12), Width - UI.Px(32), h - UI.Px(14));
+                UI.DrawText(g, title, hf, UI.TextFaint, hr);
+                UI.DrawText(g, row.Count.ToString(), hf, UI.BorderStrong,
+                    new Rectangle(hr.X + UI.TextWidth(title, hf) + UI.Px(8), hr.Y, UI.Px(40), hr.Height));
+                continue;
+            }
+
+            var rr = new RectangleF(UI.Px(4), top + 1, Width - UI.Px(4) - gutter, h - 2);
+            bool over = i == hot;
+            if (row.Checked) UI.FillRound(g, UI.Mix(BackColor, UI.Accent, .10f), rr, UI.F(8));
+            else if (over) UI.FillRound(g, UI.SurfaceHover, rr, UI.F(8));
+            if (i == cursor && Focused && ShowFocusCues)
+                UI.StrokeRound(g, UI.Accent, new RectangleF(rr.X + 1, rr.Y + 1, rr.Width - 2, rr.Height - 2), UI.F(8), UI.F(1.5f));
+
+            int iconSize = UI.Px(26);
+            var iconRect = new Rectangle((int)rr.X + UI.Px(12), (int)(rr.Y + (rr.Height - iconSize) / 2f), iconSize, iconSize);
+            bool drewIcon = false;
+            if (row.Icon != null)
+            {
+                try
+                {
+                    var oldMode = g.InterpolationMode;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(row.Icon, iconRect);
+                    g.InterpolationMode = oldMode;
+                    drewIcon = true;
+                }
+                catch (ArgumentException) { }       // bitmap disposed by a rescan while this row was still on screen
+                catch (InvalidOperationException) { }
+            }
+            if (!drewIcon) DrawFallbackIcon(g, row.Title, iconRect);
+
+            int boxSize = UI.Px(20);
+            var box = new RectangleF(rr.Right - UI.Px(14) - boxSize, rr.Y + UI.Px(7), boxSize, boxSize);
+            if (row.Checked)
+            {
+                UI.FillRound(g, UI.Accent, box, UI.F(6));
+                Icons.Draw(g, Glyph.Check, RectangleF.Inflate(box, -box.Width * .16f, -box.Height * .16f), UI.OnAccent, UI.F(1.9f));
+            }
+            else
+            {
+                UI.FillRound(g, UI.Field, box, UI.F(6));
+                UI.StrokeRound(g, over ? UI.TextDim : UI.BorderStrong,
+                    new RectangleF(box.X + .5f, box.Y + .5f, box.Width - 1, box.Height - 1), UI.F(6), UI.F(1.25f));
+            }
+
+            int textLeft = iconRect.Right + UI.Px(12);
+            RectangleF activation = ActivationBounds(rr);
+            int titleRight = (int)box.X - UI.Px(8);
+            UI.DrawText(g, row.Title, UI.Fnt(10f), UI.Text,
+                new Rectangle(textLeft, (int)rr.Y + UI.Px(4), Math.Max(0, titleRight - textLeft), UI.Px(20)));
+            if (row.Tag != null)
+            {
+                var tf = UI.Fnt(8.75f);
+                int textRight = (int)(row.Checked ? activation.Left : box.X) - UI.Px(8);
+                int tw = Math.Min(UI.TextWidth(row.Tag, tf), Math.Max(0, textRight - textLeft));
+                UI.DrawText(g, row.Tag, tf, row.TagColor ?? UI.TextFaint,
+                    new Rectangle(textLeft, (int)rr.Y + UI.Px(34), tw, UI.Px(18)));
+            }
+            if (row.Checked) DrawActivationSelector(g, activation, row.ActivationCondition);
+        }
+
+        var thumb = Thumb();
+        if (!thumb.IsEmpty)
+            UI.FillRound(g, Color.FromArgb(dragging || barHot ? 120 : 60, 255, 255, 255), thumb, thumb.Width / 2f);
+    }
+
+    int RowAt(int y)
+    {
+        int content = y + scroll;
+        for (int i = 0; i < rows.Count; i++)
+            if (content >= tops[i] && content < tops[i] + heights[i]) return i;
+        return -1;
+    }
+
+    RectangleF ActivationBounds(RectangleF row)
+    {
+        int boxSize = UI.Px(20);
+        float width = UI.Px(132);
+        return new RectangleF(
+            row.Right - UI.Px(14) - boxSize - UI.Px(8) - width,
+            row.Bottom - UI.Px(29),
+            width,
+            UI.Px(24));
+    }
+
+    static void DrawActivationSelector(Graphics g, RectangleF bounds, AppProfileActivationCondition condition)
+    {
+        UI.FillRound(g, UI.Field, bounds, UI.F(6));
+        UI.StrokeRound(g, UI.Border, bounds, UI.F(6));
+        float half = bounds.Width / 2f;
+        var focused = new RectangleF(bounds.X + UI.F(2), bounds.Y + UI.F(2), half - UI.F(2), bounds.Height - UI.F(4));
+        var open = new RectangleF(bounds.X + half, bounds.Y + UI.F(2), half - UI.F(2), bounds.Height - UI.F(4));
+        bool whileRunning = condition == AppProfileActivationCondition.WhileRunning;
+        var selected = whileRunning ? open : focused;
+        UI.FillRound(g, UI.Mix(UI.Field, UI.Accent, .18f), selected, UI.F(4));
+        UI.DrawText(g, "Focused", UI.Fnt(7.5f, !whileRunning), whileRunning ? UI.TextDim : UI.Accent,
+            Rectangle.Round(focused), TextFormatFlags.HorizontalCenter);
+        UI.DrawText(g, "While open", UI.Fnt(7.5f, whileRunning), whileRunning ? UI.Accent : UI.TextDim,
+            Rectangle.Round(open), TextFormatFlags.HorizontalCenter);
+    }
+
+    void UpdateHot(Point p)
+    {
+        int i = RowAt(p.Y);
+        if (i >= 0 && rows[i].Kind != AppRowKind.App) i = -1;
+        bool bar = !Thumb().IsEmpty && p.X >= Width - UI.Px(14);
+        if (i != hot || bar != barHot)
+        {
+            hot = i; barHot = bar;
+            Cursor = i >= 0 && !bar ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragging)
+        {
+            int track = Height - UI.Px(8), th = Thumb().Height;
+            float t = (e.Y - dragGrab - UI.Px(4)) / (float)Math.Max(1, track - th);
+            scroll = (int)(UI.Clamp(t, 0f, 1f) * MaxScroll);
+            Invalidate();
+            return;
+        }
+        UpdateHot(e.Location);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (!Focused) Focus();
+        var thumb = Thumb();
+        if (e.Button == MouseButtons.Left && !thumb.IsEmpty && e.X >= Width - UI.Px(14) && e.Y >= thumb.Y && e.Y <= thumb.Bottom)
+        {
+            dragging = true;
+            dragGrab = e.Y - thumb.Y;
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); dragging = false; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = -1; barHot = false; Invalidate(); }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        scroll = UI.Clamp(scroll - e.Delta * UI.Px(56) / 120, 0, MaxScroll);
+        UpdateHot(PointToClient(Cursor.Position));
+        Invalidate();
+    }
+
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);
+        if (e.Button != MouseButtons.Left || hot < 0 || (e.X >= Width - UI.Px(14) && MaxScroll > 0)) return;
+        cursor = hot;
+        var row = rows[hot];
+        var bounds = new RectangleF(UI.Px(4), tops[hot] - scroll + 1,
+            Width - UI.Px(4) - Gutter, heights[hot] - 2);
+        var activation = ActivationBounds(bounds);
+        if (row.Checked && activation.Contains(e.Location))
+        {
+            var condition = e.X < activation.Left + activation.Width / 2f
+                ? AppProfileActivationCondition.Focused
+                : AppProfileActivationCondition.WhileRunning;
+            if (condition != row.ActivationCondition)
+            {
+                row.ActivationCondition = condition;
+                ActivationChanged?.Invoke(row);
+            }
+            Invalidate();
+            return;
+        }
+        Toggle(hot);
+    }
+
+    void Toggle(int index)
+    {
+        if (index < 0 || index >= rows.Count || rows[index].Kind != AppRowKind.App) return;
+        rows[index].Checked = !rows[index].Checked;
+        Toggled?.Invoke(rows[index]);
+        Invalidate();
+    }
+
+    // ── keyboard ──
+
+    protected override bool IsInputKey(Keys keyData) =>
+        keyData is Keys.Up or Keys.Down or Keys.Left or Keys.Right or Keys.PageUp or Keys.PageDown or Keys.Home or Keys.End || base.IsInputKey(keyData);
+
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        if (cursor < 0) Move(1);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        switch (e.KeyCode)
+        {
+            case Keys.Left:
+            case Keys.Right:
+                if (cursor >= 0 && rows[cursor].Checked)
+                {
+                    rows[cursor].ActivationCondition = e.KeyCode == Keys.Right
+                        ? AppProfileActivationCondition.WhileRunning
+                        : AppProfileActivationCondition.Focused;
+                    ActivationChanged?.Invoke(rows[cursor]);
+                    Invalidate();
+                    e.Handled = true;
+                }
+                break;
+            case Keys.Up: Move(-1); e.Handled = true; break;
+            case Keys.Down: Move(1); e.Handled = true; break;
+            case Keys.PageUp: Move(-8); e.Handled = true; break;
+            case Keys.PageDown: Move(8); e.Handled = true; break;
+            case Keys.Home: cursor = -1; Move(1); e.Handled = true; break;
+            case Keys.End: cursor = rows.Count; Move(-1); e.Handled = true; break;
+            case Keys.Space:
+            case Keys.Enter:
+                Toggle(cursor); e.Handled = true; break;
+        }
+    }
+
+    /// <summary>Moves the keyboard cursor by <paramref name="delta"/> app rows, skipping category headers.</summary>
+    void Move(int delta)
+    {
+        if (rows.Count == 0) return;
+        int step = Math.Sign(delta), remaining = Math.Abs(delta), i = cursor, landed = -1;
+        while (remaining > 0)
+        {
+            int n = i + step;
+            while (n >= 0 && n < rows.Count && rows[n].Kind != AppRowKind.App) n += step;
+            if (n < 0 || n >= rows.Count) break;
+            i = n; landed = n; remaining--;
+        }
+        if (landed < 0) return;
+        cursor = landed;
+        EnsureVisible(landed);
+        Invalidate();
+    }
+
+    void EnsureVisible(int index)
+    {
+        int want = index > 0 && rows[index - 1].Kind == AppRowKind.Header ? tops[index - 1] : tops[index];
+        int bottom = tops[index] + heights[index];
+        if (want < scroll) scroll = Math.Max(0, want);
+        else if (bottom > scroll + Height) scroll = Math.Min(MaxScroll, bottom - Height + UI.Px(6));
+    }
+}
+
 /// <summary>
 /// WinForms only sends the wheel to the focused control. This forwards it to whichever list is under the
 /// cursor, so scrolling works without stealing focus from the search box.
@@ -876,7 +1279,7 @@ internal sealed class WheelRedirector : IMessageFilter
         if (m.Msg != WM_MOUSEWHEEL) return false;
         IntPtr target = WindowFromPoint(Cursor.Position);
         if (target == IntPtr.Zero || target == m.HWnd) return false;
-        if (Control.FromHandle(target) is not ItemList) return false;
+        if (Control.FromHandle(target) is not (ItemList or AppList)) return false;
         SendMessage(target, m.Msg, m.WParam, m.LParam);
         return true;
     }

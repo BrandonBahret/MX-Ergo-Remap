@@ -3,9 +3,13 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 namespace ErgoControl;
@@ -29,6 +33,11 @@ public sealed class MainForm : Form
     readonly Dictionary<string, string> shiftBindings = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, string> doubleTapBindings = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, string> shiftDoubleTapBindings = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, AppBindingProfile> appProfiles = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, DiscoveredApplication> discoveredApplications = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> runningAppProfileKeys = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> runningProfileConflicts = new(StringComparer.OrdinalIgnoreCase);
+    readonly AppBindingProfile runningAppProfile = new();
     // Sources currently holding "Shift layer (hold)". The shift layer is active while this is non-empty.
     readonly HashSet<string> shiftHolders = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, ButtonPress> buttonPresses = new(StringComparer.OrdinalIgnoreCase);
@@ -39,8 +48,9 @@ public sealed class MainForm : Form
     readonly Dictionary<string, string> activeMouseTargets = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, int> heldTargetCounts = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, System.Windows.Forms.Timer> pendingLeftClicks = new(StringComparer.OrdinalIgnoreCase);
-    bool running = true, toggling, allowExit;
+    bool allowExit;
     bool editingShift;                       // which layer the Buttons screen is editing
+    string? editingAppProfile;
     int wheelAccum, wheelInject;             // partial-notch accumulators (see HandleWheel)
     bool wheelSyncRunning, wheelSyncAgain;
     int pointerSpeedPercent = 50;
@@ -54,6 +64,8 @@ public sealed class MainForm : Form
     readonly Queue<int> smoothScrollSteps = new();
     readonly System.Windows.Forms.Timer smoothScrollTimer = new() { Interval = 8 };
     readonly System.Windows.Forms.Timer pointerSpeedTimer = new() { Interval = 160 };
+    readonly System.Windows.Forms.Timer appProfileTimer = new() { Interval = 2000 };
+    string lastAppProfileConflict = "";
 
     static readonly Dictionary<string, string> DefaultMappings = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -72,9 +84,28 @@ public sealed class MainForm : Form
     const string ScrollUp = "Scroll up", ScrollDown = "Scroll down", ScrollLeft = "Scroll left", ScrollRight = "Scroll right";
     const string ShiftHold = "Shift layer (hold)";
     const string Inherit = "Same as base layer";       // pseudo-action: removes a shift-layer override
+    const string UseGlobalBinding = "Use global binding";
+    const string AppBaseLayer = "\u0001app-base-layer";
     const int DoubleTapWindowMs = 300;
     const int LeftClickHoldThresholdMs = 150;
     static readonly string[] DivertedButtons = { "Middle button", "Back", "Forward", "Precision Mode", "Wheel tilt left", "Wheel tilt right" };
+    static readonly Dictionary<string, string> FriendlyAppNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["brave"] = "Brave",
+        ["chrome"] = "Google Chrome",
+        ["code"] = "Visual Studio Code",
+        ["discord"] = "Discord",
+        ["excel"] = "Microsoft Excel",
+        ["firefox"] = "Mozilla Firefox",
+        ["msedge"] = "Microsoft Edge",
+        ["notepad"] = "Notepad",
+        ["outlook"] = "Microsoft Outlook",
+        ["powerpnt"] = "Microsoft PowerPoint",
+        ["spotify"] = "Spotify",
+        ["teams"] = "Microsoft Teams",
+        ["vlc"] = "VLC media player",
+        ["winword"] = "Microsoft Word"
+    };
 
     static readonly string[] CategoryOrder = { "Layers", "Recommended", "Media", "Mouse", "Keyboard", "Windows", "Utility", "Custom actions" };
     static readonly string[] TargetNames = { "Left mouse button", "Right mouse button", "Middle mouse button" };
@@ -82,13 +113,18 @@ public sealed class MainForm : Form
     // ── UI ───────────────────────────────────────────────────────────────────────────────────
     string currentScreen = "Buttons";
     string? selectedSource;
+    bool appProfilesOpen;
+    bool applicationsScanned;
+    bool showMoreApplications;
+    readonly HashSet<string> appProfileSelection = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, AppProfileActivationCondition> appProfileActivationSelection = new(StringComparer.OrdinalIgnoreCase);
 
     ConnectionBadge badge = null!;
-    ToggleSwitch remapSwitch = null!;
-    BatteryIndicator batteryIndicator = null!;
     FooterBar footer = null!;
     NavItem navButtons = null!, navPointScroll = null!, navActions = null!, navSettings = null!;
     Control buttonsScreen = null!, pointScrollScreen = null!, actionsScreen = null!, settingsScreen = null!;
+    Control appProfilesScreen = null!;
+    TableLayoutPanel contentHost = null!;
     MouseView mouseView = null!;
     BufferedTable buttonsGrid = null!;
     Sheet sheet = null!;
@@ -96,6 +132,12 @@ public sealed class MainForm : Form
     TextField sheetSearch = null!;
     ItemList sheetList = null!;
     Segmented gestureSeg = null!;
+    FlowLayoutPanel appProfileStrip = null!;
+    readonly ToolTip appProfileToolTip = new();
+    AppList appList = null!;
+    TextField appSearch = null!;
+    Heading appListHeading = null!;
+    Btn showMoreAppsButton = null!, confirmAppsButton = null!;
 
     ItemList libraryList = null!;
     TextField librarySearch = null!;
@@ -136,6 +178,7 @@ public sealed class MainForm : Form
             if (smoothScrollSteps.Count == 0) smoothScrollTimer.Stop();
         };
         pointerSpeedTimer.Tick += (_, _) => ApplyPointerSpeed();
+        appProfileTimer.Tick += (_, _) => RefreshRunningAppProfiles();
         ShowScreen("Buttons");
         SetStatus("Looking for your MX Ergo…");
         Application.AddMessageFilter(wheelRedirector);
@@ -153,11 +196,11 @@ public sealed class MainForm : Form
             {
                 badge.State = connected ? BadgeState.Connected : BadgeState.Disconnected;
                 badge.Text = connected ? "Connected" : "Not connected";
-                batteryIndicator.SetConnected(connected);
+                footer.SetConnected(connected);
                 if (!connected) ReleaseAllHeldTargets();
                 else
                 {
-                    SetStatus(running ? "Connected. Custom button actions are on." : "Connected. Custom buttons are off, so the mouse behaves natively.");
+                    SetStatus("Connected.");
                     if (configuredPointerSpeed.HasValue) ApplyPointerSpeed();
                     else UpdatePointerSpeedDisplay(PointerSpeedPercentFromRaw(hidpp?.PointerSpeedRaw ?? 256));
                     SyncWheelDiversion(false);
@@ -176,7 +219,7 @@ public sealed class MainForm : Form
         hidpp.BatteryStatusChanged += (percentage, charging) =>
         {
             if (!IsHandleCreated || IsDisposed) return;
-            BeginInvoke(new Action(() => batteryIndicator.SetBatteryStatus(percentage, charging)));
+            BeginInvoke(new Action(() => footer.SetBatteryStatus(percentage, charging)));
         };
         hidpp.DiagnosticChanged += message =>
         {
@@ -200,6 +243,8 @@ public sealed class MainForm : Form
         Shown += (_, _) =>
         {
             SyncWheelDiversion(false);   // records the desired state so the first connect applies it
+            RefreshRunningAppProfiles();
+            appProfileTimer.Start();
             hidpp?.Start();
         };
 
@@ -229,7 +274,12 @@ public sealed class MainForm : Form
                 smoothScrollTimer.Dispose();
                 pointerSpeedTimer.Stop();
                 pointerSpeedTimer.Dispose();
+                appProfileTimer.Stop();
+                appProfileTimer.Dispose();
                 hidpp?.Dispose();
+                foreach (var app in discoveredApplications.Values)
+                    app.IconImage?.Dispose();
+                discoveredApplications.Clear();
                 SaveConfig();
             }
         };
@@ -237,6 +287,19 @@ public sealed class MainForm : Form
 
     // ── window chrome ────────────────────────────────────────────────────────────────────────
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", SetLastError = true)] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr hwnd, EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern int GetApplicationUserModelId(IntPtr process, ref uint applicationUserModelIdLength, StringBuilder? applicationUserModelId);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+    static extern int SHCreateItemFromParsingName(string path, IntPtr bindContext, ref Guid interfaceId, out IShellItemImageFactory imageFactory);
+    [DllImport("shell32.dll", PreserveSig = true)]
+    static extern int SHGetPropertyStoreForWindow(IntPtr window, ref Guid interfaceId, out IPropertyStore propertyStore);
+    [DllImport("ole32.dll")]
+    static extern int PropVariantClear(ref NativePropVariant value);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr handle);
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
@@ -253,6 +316,11 @@ public sealed class MainForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (keyData == Keys.Escape && appProfilesOpen)
+        {
+            ShowScreen(currentScreen);
+            return true;
+        }
         if (keyData == Keys.Escape && currentScreen == "Buttons" && selectedSource != null)
         {
             CloseSheet();
@@ -280,6 +348,8 @@ public sealed class MainForm : Form
         ShowInTaskbar = true;
         WindowState = FormWindowState.Normal;
         Activate();
+        if (runningProfileConflicts.Count > 0)
+            SetStatus("Conflicting open app profiles. Their conflicting bindings use global actions; edit a profile or close an app to resolve.");
     }
 
     void ExitApplication()
@@ -325,36 +395,20 @@ public sealed class MainForm : Form
 
     Control BuildTopBar()
     {
-        var bar = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 5, BottomBorder = true };
+        var bar = new BufferedTable { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 4, BottomBorder = true };
         bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        bar.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.Px(1)));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(32)));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
         var title = new TextLabel("MX Ergo", 15f, true) { Margin = new Padding(0, 0, UI.Px(16), 0), Anchor = AnchorStyles.Left };
         badge = new ConnectionBadge("Looking for your mouse…") { Anchor = AnchorStyles.Left };
 
-        remapSwitch = new ToggleSwitch("Custom buttons") { Checked = true };
-        remapSwitch.UserToggled += OnRemapToggled;
-
-        var tips = new ToolTip();
-        tips.SetToolTip(remapSwitch, "When off, every MX Ergo button does what it normally does");
-
-        var right = new FlowLayoutPanel
-        {
-            AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
-            Anchor = AnchorStyles.Right, Margin = new Padding(0, 0, UI.Px(32), 0), BackColor = UI.Bg
-        };
-        right.Controls.Add(remapSwitch);
-        var quit = new Btn("Quit", BtnKind.Ghost, Glyph.Close) { Margin = new Padding(UI.Px(8), 0, 0, 0) };
-        quit.Click += (_, _) => ExitApplication();
-        right.Controls.Add(quit);
-
         bar.Controls.Add(title, 1, 0);
         bar.Controls.Add(badge, 2, 0);
-        bar.Controls.Add(right, 4, 0);
+        bar.Controls.Add(BuildAppProfileBar(), 3, 0);
         return bar;
     }
 
@@ -373,7 +427,7 @@ public sealed class MainForm : Form
         };
         side.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         side.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        side.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(64)));
+        side.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(36)));
 
         var nav = new FlowLayoutPanel
         {
@@ -393,27 +447,70 @@ public sealed class MainForm : Form
         nav.Controls.Add(navActions);
         nav.Controls.Add(navSettings);
 
-        batteryIndicator = new BatteryIndicator { Dock = DockStyle.Fill, Margin = Padding.Empty };
         side.Controls.Add(nav, 0, 0);
-        side.Controls.Add(batteryIndicator, 0, 1);
+
+        var closeApp = new Btn("Close App", BtnKind.Ghost, Glyph.Close)
+        {
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty,
+            TextLeftAligned = true
+        };
+        closeApp.Click += (_, _) => ExitApplication();
+        side.Controls.Add(closeApp, 0, 1);
 
         buttonsScreen = BuildButtonsScreen();
         pointScrollScreen = BuildPointScrollScreen();
         actionsScreen = BuildActionsScreen();
         settingsScreen = BuildSettingsScreen();
+        appProfilesScreen = BuildAppProfilesScreen();
 
-        var host = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = UI.Bg };
-        host.Controls.Add(buttonsScreen);
-        host.Controls.Add(pointScrollScreen);
-        host.Controls.Add(actionsScreen);
-        host.Controls.Add(settingsScreen);
+        contentHost = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty,
+            Padding = new Padding(0, UI.Px(12), 0, 0),
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = UI.Bg
+        };
+        contentHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        contentHost.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
+        contentHost.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        foreach (Control screen in new[] { buttonsScreen, pointScrollScreen, actionsScreen, settingsScreen })
+        {
+            screen.Dock = DockStyle.Fill;
+            contentHost.Controls.Add(screen, 0, 0);
+        }
+        appProfilesScreen.Dock = DockStyle.Fill;
+        appProfilesScreen.Visible = false;
+        contentHost.Controls.Add(appProfilesScreen, 1, 0);
         body.Controls.Add(side, 0, 0);
-        body.Controls.Add(host, 1, 0);
+        body.Controls.Add(contentHost, 1, 0);
         return body;
     }
 
     void ShowScreen(string screen)
     {
+        if (appProfilesOpen && HasPendingAppProfileChanges())
+        {
+            DialogResult result = MessageBox.Show(this,
+                "Save app profile changes before leaving this page?",
+                "Unsaved app profile changes",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button1);
+            if (result == DialogResult.Cancel) return;
+            if (result == DialogResult.Yes)
+                SaveAppProfileChanges();
+            else
+            {
+                RefreshAppProfileManagerLists();
+                CloseAppProfiles();
+            }
+        }
+        else if (appProfilesOpen)
+            CloseAppProfiles();
+
         currentScreen = screen;
         navButtons.Selected = screen == "Buttons";
         navPointScroll.Selected = screen == "Point and scroll";
@@ -427,19 +524,32 @@ public sealed class MainForm : Form
         else if (screen == "Buttons") mouseView.Invalidate();
     }
 
+    int PendingAppProfileChangeCount()
+    {
+        var selected = SelectedAppProfileKeys();
+        int changes = discoveredApplications.Keys.Count(key => appProfiles.ContainsKey(key) != selected.Contains(key));
+        foreach (string key in selected)
+            if (appProfiles.TryGetValue(key, out var profile) &&
+                appProfileActivationSelection.GetValueOrDefault(key, profile.ActivationCondition) != profile.ActivationCondition)
+                changes++;
+        return changes;
+    }
+
+    bool HasPendingAppProfileChanges() => appList != null && PendingAppProfileChangeCount() > 0;
+
+    HashSet<string> SelectedAppProfileKeys() =>
+        new(appProfileSelection, StringComparer.OrdinalIgnoreCase);
+
     // ── Buttons screen ───────────────────────────────────────────────────────────────────────
     Control BuildButtonsScreen()
     {
-        buttonsGrid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 2 };
+        buttonsGrid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 2 };
         buttonsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         buttonsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
-        buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(80)));
         buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(44)));
         buttonsGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var heading = new Heading { Title = "Buttons", Subtitle = "Select a button on the mouse to change what it does.", Dock = DockStyle.Fill, Margin = Padding.Empty };
-
-        mouseView = new MouseView { Dock = DockStyle.Fill, Margin = Padding.Empty, MappingText = GetDisplayedMapping, MappingInherited = IsInheritedInShift };
+        mouseView = new MouseView { Dock = DockStyle.Fill, Margin = Padding.Empty, MappingText = GetDisplayedMapping, MappingInherited = IsMappingInherited };
         mouseView.Clicked += OpenSheet;
 
         sheet = BuildSheet();
@@ -447,12 +557,907 @@ public sealed class MainForm : Form
         sheet.Dock = DockStyle.Fill;
         sheet.Margin = Padding.Empty;
 
-        buttonsGrid.Controls.Add(heading, 0, 0);
-        buttonsGrid.Controls.Add(BuildLayerBar(), 0, 1);
-        buttonsGrid.Controls.Add(mouseView, 0, 2);
+        buttonsGrid.Controls.Add(BuildLayerBar(), 0, 0);
+        buttonsGrid.Controls.Add(mouseView, 0, 1);
         buttonsGrid.Controls.Add(sheet, 1, 0);
-        buttonsGrid.SetRowSpan(sheet, 3);
+        buttonsGrid.SetRowSpan(sheet, 2);
         return buttonsGrid;
+    }
+
+    Control BuildAppProfileBar()
+    {
+        appProfileStrip = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+            AutoScroll = true,
+            Padding = new Padding(0, 0, UI.Px(28), 0),
+            Margin = Padding.Empty,
+            BackColor = UI.Bg
+        };
+        appProfileStrip.Resize += (_, _) => CenterAppProfileStrip();
+        appProfileToolTip.InitialDelay = 400;
+        RefreshAppProfileSelector();
+        return appProfileStrip;
+    }
+
+    void CenterAppProfileStrip()
+    {
+        int top = Math.Max(0, (appProfileStrip.Height - UI.Px(36)) / 2);
+        appProfileStrip.Padding = new Padding(0, top, UI.Px(28), 0);
+    }
+
+    void RefreshAppProfileSelector()
+    {
+        if (appProfileStrip == null) return;
+
+        EnsureApplicationsScanned();
+        foreach (Control control in appProfileStrip.Controls.Cast<Control>().ToArray())
+        {
+            appProfileStrip.Controls.Remove(control);
+            control.Dispose();
+        }
+
+        var add = new Btn("", BtnKind.Ghost, Glyph.Plus)
+        {
+            AutoFit = false,
+            Width = UI.Px(36),
+            Height = UI.Px(36),
+            Margin = new Padding(UI.Px(2), 0, 0, 0),
+            AccessibleName = "Manage app profiles",
+            AccessibleRole = AccessibleRole.PushButton
+        };
+        add.Click += (_, _) => ManageAppProfiles();
+        appProfileToolTip.SetToolTip(add, "Add or remove app profiles");
+        appProfileStrip.Controls.Add(add);
+
+        foreach (string processName in appProfiles.Keys.OrderBy(name =>
+                     discoveredApplications.TryGetValue(name, out var item) ? item.DisplayName : name,
+                     StringComparer.OrdinalIgnoreCase))
+        {
+            discoveredApplications.TryGetValue(processName, out var app);
+            var profileButton = new AppProfileButton(app?.DisplayName ?? processName, app?.IconImage, false)
+            {
+                Selected = string.Equals(editingAppProfile, processName, StringComparison.OrdinalIgnoreCase),
+                ProfileName = processName,
+                Margin = new Padding(0, 0, UI.Px(4), 0)
+            };
+            string profileName = processName;
+            profileButton.Click += (_, _) => SelectAppProfile(profileName);
+            string activation = appProfiles[processName].ActivationCondition == AppProfileActivationCondition.WhileRunning
+                ? "while open"
+                : "while focused";
+            appProfileToolTip.SetToolTip(profileButton, $"{app?.DisplayName ?? processName} keybindings · {activation}");
+            appProfileStrip.Controls.Add(profileButton);
+        }
+
+        var global = new AppProfileButton("Global bindings", null, isGlobal: true)
+        {
+            Selected = editingAppProfile == null,
+            Margin = new Padding(0, 0, UI.Px(4), 0)
+        };
+        global.Click += (_, _) => SelectAppProfile(null);
+        appProfileToolTip.SetToolTip(global, "Global keybindings");
+        appProfileStrip.Controls.Add(global);
+    }
+
+    void EnsureApplicationsScanned()
+    {
+        if (applicationsScanned) return;
+        applicationsScanned = true;
+        DiscoverApplications();
+    }
+
+    void RescanApplications()
+    {
+        HashSet<string>? selectedProfiles = appProfilesOpen ? SelectedAppProfileKeys() : null;
+        Cursor.Current = Cursors.WaitCursor;
+        // Rows hold references to the icons below; empty the list before they are disposed.
+        appList?.SetRows(Array.Empty<AppRow>());
+        foreach (Control control in appProfileStrip.Controls.Cast<Control>().ToArray())
+        {
+            appProfileStrip.Controls.Remove(control);
+            control.Dispose();
+        }
+        foreach (var app in discoveredApplications.Values)
+            app.IconImage?.Dispose();
+        discoveredApplications.Clear();
+        applicationsScanned = false;
+        EnsureApplicationsScanned();
+        selectedProfiles?.IntersectWith(discoveredApplications.Keys);
+        RefreshAppProfileSelector();
+        if (appProfilesOpen)
+            RefreshAppProfileManagerLists(selectedProfiles);
+    }
+
+    void SelectAppProfile(string? processName)
+    {
+        editingAppProfile = processName;
+        foreach (Control control in appProfileStrip.Controls)
+            if (control is AppProfileButton profileButton)
+                profileButton.Selected = string.Equals(
+                    editingAppProfile, profileButton.IsGlobal ? null : profileButton.ProfileName,
+                    StringComparison.OrdinalIgnoreCase);
+
+        UpdateLayerHint();
+        mouseView.Invalidate();
+        if (selectedSource != null)
+        {
+            sheetHeading.Title = SheetTitle(selectedSource);
+            UpdateSheetSubtitle(selectedSource);
+            RebuildSheet(false);
+            sheetList.ScrollToSelected();
+        }
+    }
+
+    void DiscoverApplications()
+    {
+        DiscoverInstalledApplications();
+        DiscoverRunningApplications();
+        AddUncataloguedProfiles();
+        FinishDiscovery(AppCatalog.ReadUsage());
+    }
+
+    /// <summary>Marks catalogued apps that are open right now, and adds open apps the Start menu doesn't know about.</summary>
+    void DiscoverRunningApplications()
+    {
+        Process[] processes;
+        try { processes = Process.GetProcesses(); }
+        catch (Win32Exception ex)
+        {
+            SetStatus($"Could not discover running apps: {ex.Message}");
+            return;
+        }
+
+        foreach (Process process in processes)
+        {
+            using (process)
+            {
+                string processName;
+                uint processId;
+                try
+                {
+                    if (process.MainWindowHandle == IntPtr.Zero || string.IsNullOrWhiteSpace(process.MainWindowTitle))
+                        continue;
+                    processName = process.ProcessName;
+                    processId = (uint)process.Id;
+                }
+                catch (InvalidOperationException) { continue; }
+                catch (Win32Exception) { continue; }
+
+                bool hasProfile = appProfiles.ContainsKey(processName);
+                if (IsSystemHostProcess(processName) || (!hasProfile && AppCatalog.IsHiddenStem(processName)))
+                    continue;
+
+                string? executablePath = null;
+                try { executablePath = process.MainModule?.FileName; }
+                catch (InvalidOperationException) { }
+                catch (Win32Exception) { }
+                catch (NotSupportedException) { }
+
+                // Already in the Start-menu catalogue? Then it is just running, not a new app.
+                string? aumid = GetApplicationIdForProcess(processId);
+                DiscoveredApplication? known = null;
+                if (aumid != null) discoveredApplications.TryGetValue(aumid, out known);
+                if (known == null) discoveredApplications.TryGetValue(processName, out known);
+                if (known == null && executablePath != null)
+                    known = discoveredApplications.Values.FirstOrDefault(a =>
+                        string.Equals(a.ExecutablePath, executablePath, StringComparison.OrdinalIgnoreCase));
+                if (known != null)
+                {
+                    known.Running = true;
+                    continue;
+                }
+
+                string displayName = FriendlyProcessName(processName);
+                if (!string.IsNullOrWhiteSpace(executablePath))
+                {
+                    try
+                    {
+                        var version = FileVersionInfo.GetVersionInfo(executablePath);
+                        string? description = version.FileDescription;
+                        if (string.IsNullOrWhiteSpace(description))
+                            description = version.ProductName;
+                        if (!string.IsNullOrWhiteSpace(description) &&
+                            !description.Trim().Equals(processName, StringComparison.OrdinalIgnoreCase))
+                            displayName = description.Trim();
+                    }
+                    catch (ArgumentException) { }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                displayName = AppCatalog.CleanName(displayName);
+                if (!hasProfile && AppCatalog.IsJunk(displayName, processName, executablePath))
+                    continue;
+
+                Bitmap? iconImage = string.IsNullOrWhiteSpace(executablePath) ? null : ExtractExecutableIcon(executablePath);
+                discoveredApplications[processName] =
+                    new DiscoveredApplication(processName, displayName, executablePath, iconImage)
+                    { Aumid = aumid, Running = true };
+            }
+        }
+    }
+
+    void RefreshRunningAppProfiles()
+    {
+        var running = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool hasPackagedProfiles = appProfiles.Any(entry =>
+            entry.Key.Contains('!') && entry.Value.ActivationCondition == AppProfileActivationCondition.WhileRunning);
+        Process[] processes;
+        try { processes = Process.GetProcesses(); }
+        catch (Win32Exception ex)
+        {
+            runningAppProfileKeys.Clear();
+            RebuildRunningAppProfile();
+            SetStatus($"Could not check running app profiles: {ex.Message}");
+            return;
+        }
+
+        foreach (Process process in processes)
+        {
+            using (process)
+            {
+                string processName;
+                uint processId;
+                IntPtr mainWindowHandle;
+                try
+                {
+                    mainWindowHandle = process.MainWindowHandle;
+                    if (mainWindowHandle == IntPtr.Zero) continue;
+                    processName = process.ProcessName;
+                    processId = (uint)process.Id;
+                }
+                catch (InvalidOperationException) { continue; }
+                catch (Win32Exception) { continue; }
+
+                AddRunningAppProfile(running, processName);
+                if (hasPackagedProfiles)
+                {
+                    if (IsSystemHostProcess(processName))
+                    {
+                        EnumChildWindows(mainWindowHandle, (child, _) =>
+                        {
+                            if (GetWindowThreadProcessId(child, out uint childProcessId) == 0 ||
+                                childProcessId == 0 || childProcessId == processId)
+                                return true;
+                            AddRunningAppProfile(running, GetApplicationIdForProcess(childProcessId));
+                            return true;
+                        }, IntPtr.Zero);
+                    }
+                    else
+                        AddRunningAppProfile(running, GetApplicationIdForProcess(processId));
+                }
+            }
+        }
+
+        runningAppProfileKeys.Clear();
+        runningAppProfileKeys.UnionWith(running);
+        RebuildRunningAppProfile();
+    }
+
+    void AddRunningAppProfile(HashSet<string> running, string? profileKey)
+    {
+        if (profileKey != null &&
+            appProfiles.TryGetValue(profileKey, out var profile) &&
+            profile.ActivationCondition == AppProfileActivationCondition.WhileRunning)
+            running.Add(profileKey);
+    }
+
+    void RebuildRunningAppProfile()
+    {
+        var profiles = runningAppProfileKeys
+            .Where(appProfiles.ContainsKey)
+            .Select(key => appProfiles[key])
+            .ToArray();
+
+        runningAppProfile.Bindings.Clear();
+        runningAppProfile.ShiftBindings.Clear();
+        runningAppProfile.DoubleTapBindings.Clear();
+        runningAppProfile.ShiftDoubleTapBindings.Clear();
+        runningProfileConflicts.Clear();
+        MergeRunningBindings(profiles, profile => profile.Bindings, runningAppProfile.Bindings, "Base");
+        MergeRunningBindings(profiles, profile => profile.ShiftBindings, runningAppProfile.ShiftBindings, "Shift");
+        MergeRunningBindings(profiles, profile => profile.DoubleTapBindings, runningAppProfile.DoubleTapBindings, "Double-tap");
+        MergeRunningBindings(profiles, profile => profile.ShiftDoubleTapBindings, runningAppProfile.ShiftDoubleTapBindings, "Shift double-tap");
+
+        string conflictSignature = string.Join("|", runningProfileConflicts.OrderBy(key => key, StringComparer.OrdinalIgnoreCase));
+        if (conflictSignature.Length > 0 && conflictSignature != lastAppProfileConflict)
+        {
+            trayIcon.Visible = true;
+            trayIcon.BalloonTipTitle = "App profile conflict";
+            trayIcon.BalloonTipText = "Open app profiles assign different actions to the same control. Open ErgoControl to resolve the conflict.";
+            trayIcon.ShowBalloonTip(5000, trayIcon.BalloonTipTitle, trayIcon.BalloonTipText, ToolTipIcon.Warning);
+            SetStatus("Conflicting open app profiles. Open ErgoControl to resolve them.");
+        }
+        else if (conflictSignature.Length == 0 && lastAppProfileConflict.Length > 0 &&
+                 trayIcon.Visible && Visible)
+        {
+            trayIcon.Visible = false;
+        }
+        lastAppProfileConflict = conflictSignature;
+    }
+
+    void MergeRunningBindings(
+        IEnumerable<AppBindingProfile> profiles,
+        Func<AppBindingProfile, Dictionary<string, string>> selectMap,
+        Dictionary<string, string> merged,
+        string layerName)
+    {
+        var conflicts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var map in profiles.Select(selectMap))
+        {
+            foreach (var binding in map)
+            {
+                if (conflicts.Contains(binding.Key)) continue;
+                if (merged.TryGetValue(binding.Key, out string? existing))
+                {
+                    if (!existing.Equals(binding.Value, StringComparison.OrdinalIgnoreCase))
+                    {
+                        merged.Remove(binding.Key);
+                        conflicts.Add(binding.Key);
+                        runningProfileConflicts.Add($"{layerName}: {binding.Key}");
+                    }
+                }
+                else
+                    merged[binding.Key] = binding.Value;
+            }
+        }
+    }
+
+    /// <summary>Sorts apps into categories, attaches launch history, and folds duplicate Start-menu entries together.</summary>
+    void FinishDiscovery(Dictionary<string, UsageInfo> usage)
+    {
+        foreach (var app in discoveredApplications.Values)
+        {
+            app.Category = AppCatalog.Categorize(app);
+            AppCatalog.ApplyUsage(app, usage);
+        }
+
+        // The Start menu often lists one app several times (x86/x64 shortcuts, per-user and all-users copies).
+        foreach (var group in discoveredApplications.Values
+                     .GroupBy(a => a.DisplayName, StringComparer.OrdinalIgnoreCase)
+                     .Where(g => g.Count() > 1)
+                     .ToList())
+        {
+            var keep = group
+                .OrderByDescending(a => appProfiles.ContainsKey(a.ProfileKey))
+                .ThenByDescending(a => a.Running)
+                .ThenByDescending(a => a.LaunchCount)
+                .ThenByDescending(a => a.ExecutablePath != null)
+                .First();
+            foreach (var extra in group)
+            {
+                if (ReferenceEquals(extra, keep) || appProfiles.ContainsKey(extra.ProfileKey)) continue;
+                keep.Running |= extra.Running;
+                keep.LaunchCount = Math.Max(keep.LaunchCount, extra.LaunchCount);
+                if ((extra.LastUsed ?? DateTime.MinValue) > (keep.LastUsed ?? DateTime.MinValue))
+                    keep.LastUsed = extra.LastUsed;
+                discoveredApplications.Remove(extra.ProfileKey);
+                extra.IconImage?.Dispose();
+            }
+        }
+    }
+
+    void DiscoverInstalledApplications()
+    {
+        object? shell = null, folder = null, items = null;
+        try
+        {
+            Type? shellType = Type.GetTypeFromProgID("Shell.Application");
+            if (shellType == null)
+                throw new InvalidOperationException("The Windows Shell application catalog is unavailable.");
+            shell = Activator.CreateInstance(shellType)
+                ?? throw new InvalidOperationException("Could not create the Windows Shell application catalog.");
+            folder = InvokeShellMember(shell, "NameSpace", BindingFlags.InvokeMethod, "shell:AppsFolder");
+            if (folder == null)
+                throw new InvalidOperationException("Windows did not provide the AppsFolder catalog.");
+            items = InvokeShellMember(folder, "Items", BindingFlags.InvokeMethod);
+            if (items == null)
+                throw new InvalidOperationException("Windows did not return AppsFolder items.");
+            int count = Convert.ToInt32(InvokeShellMember(items, "Count", BindingFlags.GetProperty));
+
+            for (int i = 0; i < count; i++)
+            {
+                object? item = null;
+                try
+                {
+                    item = InvokeShellMember(items, "Item", BindingFlags.InvokeMethod, i);
+                    if (item == null) continue;
+
+                    string? displayName = InvokeShellMember(item, "Name", BindingFlags.GetProperty) as string;
+                    string? itemPath = InvokeShellMember(item, "Path", BindingFlags.GetProperty) as string;
+                    string? targetPath = InvokeShellMember(item, "ExtendedProperty", BindingFlags.InvokeMethod,
+                        "System.Link.TargetParsingPath") as string;
+                    string? appUserModelId = InvokeShellMember(item, "ExtendedProperty", BindingFlags.InvokeMethod,
+                        "System.AppUserModel.ID") as string;
+                    if (string.IsNullOrWhiteSpace(displayName) || string.IsNullOrWhiteSpace(itemPath))
+                        continue;
+
+                    string cleanName = AppCatalog.CleanName(displayName);
+                    string? executablePath = IsExecutablePath(targetPath) ? targetPath
+                        : IsExecutablePath(itemPath) ? itemPath
+                        : null;
+                    string? profileKey = ApplicationProfileKey(itemPath, appUserModelId, executablePath, cleanName);
+                    if (profileKey == null || discoveredApplications.ContainsKey(profileKey))
+                        continue;
+                    // Skip system tools, installers and help shortcuts before paying for the icon. Apps that
+                    // already have a saved profile always stay, so nothing the user set up can vanish.
+                    if (!appProfiles.ContainsKey(profileKey) && AppCatalog.IsJunk(cleanName, profileKey, executablePath))
+                        continue;
+
+                    Bitmap? icon = ExtractShellItemIcon(itemPath);
+                    icon ??= executablePath == null ? null : ExtractExecutableIcon(executablePath);
+                    discoveredApplications[profileKey] = new DiscoveredApplication(
+                        profileKey, cleanName, executablePath, icon) { Aumid = appUserModelId };
+                }
+                finally
+                {
+                    if (item != null && Marshal.IsComObject(item))
+                        Marshal.ReleaseComObject(item);
+                }
+            }
+        }
+        catch (COMException ex)
+        {
+            SetStatus($"Could not read the Windows app catalog: {ex.Message}");
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is COMException comException)
+        {
+            SetStatus($"Could not read the Windows app catalog: {comException.Message}");
+        }
+        catch (TargetInvocationException ex)
+        {
+            SetStatus($"Could not read the Windows app catalog: {(ex.InnerException ?? ex).Message}");
+        }
+        catch (InvalidOperationException ex)
+        {
+            SetStatus($"Could not read the Windows app catalog: {ex.Message}");
+        }
+        finally
+        {
+            if (items != null && Marshal.IsComObject(items)) Marshal.ReleaseComObject(items);
+            if (folder != null && Marshal.IsComObject(folder)) Marshal.ReleaseComObject(folder);
+            if (shell != null && Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell);
+        }
+    }
+
+    static object? InvokeShellMember(object target, string member, BindingFlags operation, params object[] arguments) =>
+        target.GetType().InvokeMember(member,
+            operation | BindingFlags.Instance | BindingFlags.Public,
+            binder: null, target, arguments, culture: null);
+
+    static string? ApplicationProfileKey(string itemPath, string? appUserModelId, string? executablePath, string displayName)
+    {
+        if (executablePath != null)
+        {
+            string executableName = Path.GetFileNameWithoutExtension(executablePath);
+
+            // Squirrel-installed apps (Discord, GitHub Desktop, Slack...) point every shortcut at Update.exe, but the
+            // running process is named after the app, so key the profile the way the foreground lookup will see it.
+            if (executableName.Equals("Update", StringComparison.OrdinalIgnoreCase) ||
+                executableName.Equals("Squirrel", StringComparison.OrdinalIgnoreCase))
+            {
+                string appKey = Regex.Replace(displayName, "[^A-Za-z0-9]", "");
+                if (appKey.Length > 0) return appKey;
+            }
+
+            if (!Path.GetFileName(executablePath).Equals("chrome_proxy.exe", StringComparison.OrdinalIgnoreCase))
+                return executableName;
+        }
+
+        bool isShellApplicationId = !itemPath.Contains('\\') && !itemPath.Contains('/') &&
+            !Uri.IsWellFormedUriString(itemPath, UriKind.Absolute);
+        if (itemPath.Contains('!') || isShellApplicationId)
+            return string.IsNullOrWhiteSpace(appUserModelId) ? itemPath : appUserModelId;
+        return null;
+    }
+
+    static bool IsExecutablePath(string? path) =>
+        !string.IsNullOrWhiteSpace(path) &&
+        path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+
+    static bool IsSystemHostProcess(string processName) =>
+        processName.Equals("ErgoControl", StringComparison.OrdinalIgnoreCase) ||
+        processName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) ||
+        processName.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase) ||
+        processName.Equals("RuntimeBroker", StringComparison.OrdinalIgnoreCase) ||
+        processName.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+        processName.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+        processName.Equals("SearchHost", StringComparison.OrdinalIgnoreCase);
+
+    void AddUncataloguedProfiles()
+    {
+        foreach (string profileKey in appProfiles.Keys)
+            if (!discoveredApplications.ContainsKey(profileKey))
+                discoveredApplications[profileKey] = new DiscoveredApplication(
+                    profileKey, FriendlyProfileName(profileKey), null, null);
+    }
+
+    static string FriendlyProfileName(string profileKey)
+    {
+        int separator = profileKey.IndexOf('!');
+        if (separator > 0)
+        {
+            string packageName = profileKey.Substring(0, separator);
+            int publisher = packageName.LastIndexOf('_');
+            if (publisher > 0) packageName = packageName.Substring(0, publisher);
+            return FriendlyProcessName(packageName);
+        }
+        return FriendlyProcessName(profileKey);
+    }
+
+    static Bitmap? ExtractExecutableIcon(string executablePath)
+    {
+        try
+        {
+            using Icon? icon = Icon.ExtractAssociatedIcon(executablePath);
+            return icon?.ToBitmap();
+        }
+        catch (ArgumentException) { return null; }
+        catch (ExternalException) { return null; }
+        catch (IOException) { return null; }
+    }
+
+    static Bitmap? ExtractShellItemIcon(string itemPath)
+    {
+        IShellItemImageFactory? factory = null;
+        IntPtr bitmapHandle = IntPtr.Zero;
+        try
+        {
+            Guid iid = typeof(IShellItemImageFactory).GUID;
+            int result = SHCreateItemFromParsingName(
+                $"shell:AppsFolder\\{itemPath}", IntPtr.Zero, ref iid, out factory);
+            if (result < 0 || factory == null) return null;
+
+            var size = new NativeSize(64, 64);
+            result = factory.GetImage(size, 4, out bitmapHandle);
+            if (result < 0 || bitmapHandle == IntPtr.Zero) return null;
+
+            using var image = Image.FromHbitmap(bitmapHandle);
+            return new Bitmap(image);
+        }
+        catch (COMException) { return null; }
+        catch (ExternalException) { return null; }
+        catch (ArgumentException) { return null; }
+        finally
+        {
+            if (bitmapHandle != IntPtr.Zero) DeleteObject(bitmapHandle);
+            if (factory != null && Marshal.IsComObject(factory)) Marshal.ReleaseComObject(factory);
+        }
+    }
+
+    Control BuildAppProfilesScreen()
+    {
+        var panel = new Sheet { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty,
+            ColumnCount = 1,
+            RowCount = 5,
+            Padding = new Padding(UI.Px(24), UI.Px(12), UI.Px(24), UI.Px(16)),
+            BackColor = UI.Bg
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(64)));    // title
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(52)));    // search
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(48)));    // section title + show more
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));          // list
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(76)));    // confirm / discard
+
+        var heading = new Heading(20f)
+        {
+            Title = "Select applications",
+            Subtitle = "Choose apps and set when each profile applies.",
+            PadX = 0,
+            Dock = DockStyle.Fill
+        };
+        var rescan = new Btn("", BtnKind.Ghost, Glyph.Refresh)
+        {
+            AutoFit = false,
+            Width = UI.Px(36),
+            Height = UI.Px(36),
+            AccessibleName = "Rescan apps",
+            AccessibleRole = AccessibleRole.PushButton
+        };
+        rescan.Click += (_, _) => RescanApplications();
+        appProfileToolTip.SetToolTip(rescan, "Rescan installed and running apps");
+        heading.Trailing = rescan;
+
+        appSearch = new TextField(Glyph.Search, "Search apps or categories")
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, UI.Px(4), 0, UI.Px(8))
+        };
+        appSearch.ValueChanged += (_, _) => RenderAppList(resetScroll: true);
+        appSearch.InputKeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape && appSearch.Value.Length > 0)
+            {
+                appSearch.Value = "";
+                e.Handled = e.SuppressKeyPress = true;
+            }
+            else if (e.KeyCode == Keys.Down)
+            {
+                appList.Focus();
+                e.Handled = e.SuppressKeyPress = true;
+            }
+        };
+
+        appListHeading = new Heading(10f)
+        {
+            Title = "APPLICATIONS",
+            Subtitle = "Apps you use, plus ones you might.",
+            PadX = 0,
+            Dock = DockStyle.Fill
+        };
+        showMoreAppsButton = new Btn("Show more", BtnKind.Ghost)
+        {
+            AutoFit = false,
+            Width = UI.Px(116),
+            Height = UI.Px(34),
+            AccessibleName = "Show more applications"
+        };
+        showMoreAppsButton.Click += (_, _) =>
+        {
+            showMoreApplications = !showMoreApplications;
+            RenderAppList(resetScroll: false);
+        };
+        appListHeading.Trailing = showMoreAppsButton;
+
+        appList = new AppList { Dock = DockStyle.Fill };
+        appList.Toggled += row =>
+        {
+            if (row.Checked) appProfileSelection.Add(row.Key);
+            else appProfileSelection.Remove(row.Key);
+            UpdateConfirmButton();
+        };
+        appList.ActivationChanged += row =>
+        {
+            appProfileActivationSelection[row.Key] = row.ActivationCondition;
+            UpdateConfirmButton();
+        };
+        appProfileToolTip.SetToolTip(appList, "For each checked app, choose whether its profile applies when focused or while open.");
+        var listHost = new Panel { Dock = DockStyle.Fill, BackColor = UI.Surface };
+        listHost.Controls.Add(appList);
+
+        var footer = new Panel { Dock = DockStyle.Fill, BackColor = UI.Bg };
+        confirmAppsButton = new Btn("Confirm", BtnKind.Primary)
+        {
+            Dock = DockStyle.Top,
+            Height = UI.Px(38),
+            Margin = Padding.Empty
+        };
+        confirmAppsButton.Click += (_, _) => SaveAppProfileChanges();
+        var discard = new Btn("Discard", BtnKind.Ghost)
+        {
+            Width = UI.Px(100),
+            Height = UI.Px(30),
+            Anchor = AnchorStyles.Bottom
+        };
+        footer.Resize += (_, _) =>
+            discard.Location = new Point((footer.ClientSize.Width - discard.Width) / 2, footer.ClientSize.Height - discard.Height);
+        discard.Click += (_, _) =>
+        {
+            RefreshAppProfileManagerLists();
+            CloseAppProfiles();
+            SetStatus("App profile changes discarded.");
+        };
+
+        layout.Controls.Add(heading, 0, 0);
+        layout.Controls.Add(appSearch, 0, 1);
+        layout.Controls.Add(appListHeading, 0, 2);
+        layout.Controls.Add(listHost, 0, 3);
+        layout.Controls.Add(footer, 0, 4);
+        footer.Controls.Add(discard);
+        footer.Controls.Add(confirmAppsButton);
+        panel.Controls.Add(layout);
+        return panel;
+    }
+
+    void ManageAppProfiles()
+    {
+        if (appProfilesOpen) return;
+        RefreshAppProfileSelector();
+        appSearch.Value = "";
+        RefreshAppProfileManagerLists();
+        appProfilesOpen = true;
+        contentHost.SuspendLayout();
+        contentHost.ColumnStyles[1].Width = UI.F(380);
+        appProfilesScreen.Visible = true;
+        contentHost.ResumeLayout(true);
+        appSearch.FocusInput();
+    }
+
+    void CloseAppProfiles()
+    {
+        if (!appProfilesOpen) return;
+        appProfilesOpen = false;
+        contentHost.SuspendLayout();
+        appProfilesScreen.Visible = false;
+        contentHost.ColumnStyles[1].Width = 0;
+        contentHost.ResumeLayout(true);
+    }
+
+    /// <summary>Resets the checkmarks to what is saved (or to <paramref name="selectedProfiles"/>) and redraws the list.</summary>
+    void RefreshAppProfileManagerLists(HashSet<string>? selectedProfiles = null)
+    {
+        if (appList == null) return;
+
+        Dictionary<string, AppProfileActivationCondition>? pendingConditions = selectedProfiles == null
+            ? null
+            : new Dictionary<string, AppProfileActivationCondition>(appProfileActivationSelection, StringComparer.OrdinalIgnoreCase);
+        appProfileSelection.Clear();
+        if (selectedProfiles != null) appProfileSelection.UnionWith(selectedProfiles);
+        else appProfileSelection.UnionWith(appProfiles.Keys);
+        appProfileActivationSelection.Clear();
+        foreach (var app in discoveredApplications.Values)
+        {
+            if (pendingConditions != null && pendingConditions.TryGetValue(app.ProfileKey, out var pending))
+                appProfileActivationSelection[app.ProfileKey] = pending;
+            else if (appProfiles.TryGetValue(app.ProfileKey, out var profile))
+                appProfileActivationSelection[app.ProfileKey] = profile.ActivationCondition;
+            else
+                appProfileActivationSelection[app.ProfileKey] = AppProfileActivationCondition.Focused;
+        }
+        RenderAppList(resetScroll: true);
+    }
+
+    static bool MatchesAppQuery(DiscoveredApplication app, string query)
+    {
+        string haystack = $"{app.DisplayName} {app.ProfileKey} {AppCatalog.CategoryTitle(app.Category)}";
+        foreach (string word in query.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            if (haystack.IndexOf(word, StringComparison.OrdinalIgnoreCase) < 0) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Builds the picker from the discovered apps. Without a search it shows what is open right now, then apps the
+    /// user has launched lately and installed apps in a recognised category, grouped by category. Everything else
+    /// (uncategorised, not recently used) hides behind "Show more". Searching looks through all of it.
+    /// </summary>
+    void RenderAppList(bool resetScroll = true)
+    {
+        if (appList == null) return;
+
+        string query = appSearch?.Value.Trim() ?? "";
+        bool searching = query.Length > 0;
+
+        bool IsMore(DiscoveredApplication a) =>
+            a.Category == ApplicationCategory.Other && !a.InUse && !appProfileSelection.Contains(a.ProfileKey);
+
+        IEnumerable<DiscoveredApplication> pool = discoveredApplications.Values;
+        int moreCount = 0;
+        if (searching)
+            pool = pool.Where(a => MatchesAppQuery(a, query));
+        else
+        {
+            moreCount = pool.Count(IsMore);
+            if (!showMoreApplications) pool = pool.Where(a => !IsMore(a));
+        }
+        var apps = pool.ToList();
+        int shown = apps.Count;
+
+        var rows = new List<AppRow>();
+        void AddSection(string title, IEnumerable<DiscoveredApplication> items)
+        {
+            var list = items.ToList();
+            if (list.Count == 0) return;
+            rows.Add(new AppRow { Kind = AppRowKind.Header, Title = title, Count = list.Count });
+            foreach (var app in list) rows.Add(ToAppRow(app));
+        }
+
+        if (!searching)
+        {
+            AddSection("Running now", apps.Where(a => a.Running)
+                .OrderBy(a => a.DisplayName, StringComparer.OrdinalIgnoreCase));
+            apps = apps.Where(a => !a.Running).ToList();
+        }
+        foreach (ApplicationCategory category in Enum.GetValues(typeof(ApplicationCategory)))
+            AddSection(AppCatalog.CategoryTitle(category), apps
+                .Where(a => a.Category == category)
+                .OrderByDescending(a => a.Running)
+                .ThenByDescending(a => a.IsRecent ? a.LastUsed : (DateTime?)null)
+                .ThenBy(a => a.DisplayName, StringComparer.OrdinalIgnoreCase));
+
+        showMoreAppsButton.Visible = !searching && moreCount > 0;
+        showMoreAppsButton.Text = showMoreApplications ? "Show less" : $"Show {moreCount} more";
+        showMoreAppsButton.AccessibleName = showMoreApplications ? "Show fewer applications" : "Show more applications";
+        appProfileToolTip.SetToolTip(showMoreAppsButton, "Apps that are not recognised and have not been used lately");
+        appListHeading.Subtitle = searching
+            ? (shown == 1 ? "1 match" : $"{shown} matches")
+            : "Apps you use, plus ones you might.";
+
+        appList.EmptyText = searching ? $"No apps match \u201c{query}\u201d." : "No applications were found.";
+        appList.SetRows(rows, keepScroll: !resetScroll);
+        UpdateConfirmButton();
+    }
+
+    AppRow ToAppRow(DiscoveredApplication app) => new()
+    {
+        Kind = AppRowKind.App,
+        Title = app.DisplayName,
+        Key = app.ProfileKey,
+        Icon = app.IconImage,
+        Checked = appProfileSelection.Contains(app.ProfileKey),
+        ActivationCondition = appProfileActivationSelection.GetValueOrDefault(app.ProfileKey,
+            appProfiles.TryGetValue(app.ProfileKey, out var profile)
+                ? profile.ActivationCondition
+                : AppProfileActivationCondition.Focused),
+        Tag = app.Running ? "Running" : app.IsRecent ? AppCatalog.UsedAgo(app.LastUsed!.Value) : null,
+        TagColor = app.Running ? (Color?)UI.Good : null
+    };
+
+    void UpdateConfirmButton()
+    {
+        if (confirmAppsButton == null) return;
+        int changes = PendingAppProfileChangeCount();
+        confirmAppsButton.Text = changes == 0 ? "Confirm" : changes == 1 ? "Confirm 1 change" : $"Confirm {changes} changes";
+    }
+
+    void SaveAppProfileChanges()
+    {
+        var selectedProfiles = SelectedAppProfileKeys();
+        var profilesToRemove = appProfiles.Keys.Where(key => !selectedProfiles.Contains(key)).ToList();
+        var profilesToAdd = selectedProfiles.Where(key => !appProfiles.ContainsKey(key)).ToList();
+        var profilesWithConditionChanges = selectedProfiles.Where(key =>
+                appProfiles.TryGetValue(key, out var profile) &&
+                appProfileActivationSelection.GetValueOrDefault(key, profile.ActivationCondition) != profile.ActivationCondition)
+            .ToList();
+        if (profilesToRemove.Count == 0 && profilesToAdd.Count == 0 && profilesWithConditionChanges.Count == 0)
+        {
+            CloseAppProfiles();
+            return;
+        }
+
+        foreach (string profileKey in profilesToRemove)
+            appProfiles.Remove(profileKey);
+        if (editingAppProfile != null && profilesToRemove.Contains(editingAppProfile, StringComparer.OrdinalIgnoreCase))
+            editingAppProfile = null;
+
+        foreach (string profileKey in profilesToAdd)
+            if (!appProfiles.ContainsKey(profileKey))
+                appProfiles[profileKey] = new AppBindingProfile
+                {
+                    ActivationCondition = appProfileActivationSelection.GetValueOrDefault(
+                        profileKey, AppProfileActivationCondition.Focused)
+                };
+        foreach (string profileKey in profilesWithConditionChanges)
+            appProfiles[profileKey].ActivationCondition = appProfileActivationSelection[profileKey];
+        if (profilesToAdd.Count > 0)
+            editingAppProfile = profilesToAdd.LastOrDefault(key => appProfiles.ContainsKey(key));
+
+        bool saved = SaveConfig();
+        if (profilesToRemove.Count > 0) SyncWheelDiversion(false);
+        RefreshRunningAppProfiles();
+        if (saved)
+            SetStatus($"App profiles updated ({profilesToAdd.Count} added, {profilesToRemove.Count} removed, {profilesWithConditionChanges.Count} activation changes).");
+
+        RefreshAppProfileSelector();
+        RefreshAppProfileManagerLists();
+        UpdateLayerHint();
+        mouseView.Invalidate();
+        if (selectedSource != null)
+        {
+            sheetHeading.Title = SheetTitle(selectedSource);
+            UpdateSheetSubtitle(selectedSource);
+            RebuildSheet(false);
+        }
+        CloseAppProfiles();
+    }
+
+    static string FriendlyProcessName(string processName)
+    {
+        if (FriendlyAppNames.TryGetValue(processName, out string? knownName))
+            return knownName;
+
+        string spaced = Regex.Replace(processName, "([a-z0-9])([A-Z])", "$1 $2");
+        spaced = Regex.Replace(spaced, "([A-Z])([A-Z][a-z])", "$1 $2");
+        spaced = Regex.Replace(spaced, "[._-]+", " ").Trim();
+        return spaced.Length == 0
+            ? processName
+            : char.ToUpperInvariant(spaced[0]) + spaced.Substring(1);
     }
 
     // Picks which layer the cards and the action sheet edit. The mouse itself switches layers with a button
@@ -463,10 +1468,11 @@ public sealed class MainForm : Form
         layerSeg = new Segmented
         {
             Items = new[] { "Base layer", "Shift layer" },
-            Location = new Point(UI.Px(32), UI.Px(6)),
-            Size = new Size(UI.Px(280), UI.Px(40))
+            Location = new Point(UI.Px(24), UI.Px(6)),
+            Size = new Size(UI.Px(220), UI.Px(40))
         };
-        layerHint = new TextLabel("", 9f, false, UI.TextDim) { Left = UI.Px(32 + 280 + 16) };
+        layerHint = new TextLabel("", 9f, false, UI.TextDim) { Left = UI.Px(24 + 220 + 16) };
+        bar.Resize += (_, _) => CenterLayerBarControls(bar);
         layerSeg.SelectedIndexChanged += (_, _) =>
         {
             editingShift = layerSeg.SelectedIndex == 1;
@@ -479,55 +1485,58 @@ public sealed class MainForm : Form
                 sheetList.ScrollToSelected();
             }
         };
-        UpdateLayerHint();
-
         bar.Controls.Add(layerSeg);
         bar.Controls.Add(layerHint);
+        UpdateLayerHint();
         return bar;
+    }
+
+    void CenterLayerBarControls(Panel bar)
+    {
+        layerSeg.Top = Math.Max(0, (bar.ClientSize.Height - layerSeg.Height) / 2);
+        layerHint.Top = Math.Max(0, (bar.ClientSize.Height - layerHint.Height) / 2);
     }
 
     void UpdateLayerHint()
     {
+        layerHint.Visible = editingAppProfile == null;
         layerHint.Text = editingShift
             ? "Dimmed buttons are not overridden here and keep their base action."
             : "Give any button “Shift layer (hold)”, then hold it to use the Shift layer.";
-        layerHint.Top = (UI.Px(52) - layerHint.Height) / 2;
+        if (layerHint.Parent is Panel bar) CenterLayerBarControls(bar);
     }
 
     // Puts every button, scroll, and double-tap binding on both layers back to its default. Custom actions are kept.
     void ResetBindings()
     {
-        if (bindings.Count == 0 && shiftBindings.Count == 0 && doubleTapBindings.Count == 0 && shiftDoubleTapBindings.Count == 0)
+        if (!AllBindingMaps().Any(map => map.Count > 0))
         { SetStatus("Everything is already at its defaults."); return; }
 
         var answer = MessageBox.Show(this,
-            "Reset every button, scroll, and double-tap binding, on both layers, to its default?\n\nYour custom actions are kept.",
+            "Reset every button, scroll, and double-tap binding, including app profiles, to its default?\n\nYour custom actions and app profiles are kept.",
             "Reset to defaults", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes) return;
 
         ReleaseAllHeldTargets();   // drop any held button or active shift layer before the mappings change under them
-        bindings.Clear();
-        shiftBindings.Clear();
-        doubleTapBindings.Clear();
-        shiftDoubleTapBindings.Clear();
-        SaveConfig();
+        foreach (var map in AllBindingMaps()) map.Clear();
+        bool saved = SaveConfig();
+        RebuildRunningAppProfile();
         SyncWheelDiversion(false); // defaults need no wheel diversion, so the wheel goes back to native scrolling
         if (selectedSource != null) RebuildSheet(false);
         mouseView.Invalidate();
-        SetStatus("All bindings reset to their defaults.");
+        if (saved) SetStatus("All bindings reset to their defaults.");
     }
 
     Control BuildSettingsScreen()
     {
         var grid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(92)));
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(72)));
         grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         var heading = new Heading
         {
             Title = "Settings",
-            Subtitle = "Choose how the mouse diagram behaves.",
             Dock = DockStyle.Fill,
             Margin = Padding.Empty
         };
@@ -538,8 +1547,6 @@ public sealed class MainForm : Form
             Padding = new Padding(UI.Px(24))
         };
         var content = Column(UI.Surface);
-        AddRow(content, new TextLabel("Mouse diagram", 12f, true), 36);
-        AddRow(content, new TextLabel("Dots stay visible. Click and tilt regions highlight when hovered.", 9.5f, false, UI.TextDim), 40);
 
         var reset = new Btn("Reset bindings to defaults", BtnKind.Secondary);
         reset.Click += (_, _) => ResetBindings();
@@ -712,7 +1719,14 @@ public sealed class MainForm : Form
         return UI.Clamp((int)Math.Round(percent), 0, 100);
     }
 
-    string SheetTitle(string source) => editingShift ? source + " · Shift layer" : source;
+    string SheetTitle(string source) =>
+        source + (editingAppProfile != null ? " · " + AppProfileDisplayName(editingAppProfile) : "") +
+        (editingShift ? " · Shift layer" : "");
+
+    string AppProfileDisplayName(string profileKey) =>
+        discoveredApplications.TryGetValue(profileKey, out var app)
+            ? app.DisplayName
+            : FriendlyProfileName(profileKey);
 
     Sheet BuildSheet()
     {
@@ -747,27 +1761,38 @@ public sealed class MainForm : Form
             bool doubleTap = gestureSeg.SelectedIndex == 1;
             if (doubleTap)
             {
-                if (editingShift)
+                var map = EditingBindingMap(true);
+                if (name == UseGlobalBinding) map.Remove(selectedSource);
+                else if (editingShift && name == Inherit)
                 {
-                    if (name == Inherit) shiftDoubleTapBindings.Remove(selectedSource);
-                    else shiftDoubleTapBindings[selectedSource] = name;
+                    if (editingAppProfile == null) map.Remove(selectedSource);
+                    else map[selectedSource] = AppBaseLayer;
                 }
-                else doubleTapBindings[selectedSource] = name;
+                else map[selectedSource] = name;
             }
-            else if (editingShift)
+            else
             {
-                if (name == Inherit) shiftBindings.Remove(selectedSource);
-                else shiftBindings[selectedSource] = name;
+                var map = EditingBindingMap(false);
+                if (name == UseGlobalBinding) map.Remove(selectedSource);
+                else if (editingShift && name == Inherit)
+                {
+                    if (editingAppProfile == null) map.Remove(selectedSource);
+                    else map[selectedSource] = AppBaseLayer;
+                }
+                else map[selectedSource] = name;
             }
-            else bindings[selectedSource] = name;
-            SaveConfig();
+            bool saved = SaveConfig();
+            RebuildRunningAppProfile();
             SyncWheelDiversion(true);
             RebuildSheet(true);
             mouseView.Invalidate();
             string gesture = doubleTap ? "Double-tap" : "Single press";
-            SetStatus(editingShift
-                ? $"{selectedSource} ({gesture}, Shift layer) → {(name == Inherit ? "same as base" : name)}"
-                : $"{selectedSource} ({gesture}) → {name}");
+            if (saved)
+                SetStatus(name == UseGlobalBinding
+                    ? $"{selectedSource} ({gesture}) now uses its global binding."
+                    : editingShift
+                        ? $"{selectedSource} ({gesture}, Shift layer) → {(name == Inherit ? "same as base" : name)}"
+                        : $"{selectedSource} ({gesture}) → {name}");
         };
         AddRow(t, sheetList, 0, new Padding(UI.Px(8), 0, UI.Px(4), UI.Px(8)));
 
@@ -821,26 +1846,27 @@ public sealed class MainForm : Form
     {
         if (selectedSource == null) return;
         bool doubleTap = gestureSeg.SelectedIndex == 1;
-        string current = doubleTap
-            ? editingShift ? shiftDoubleTapBindings.GetValueOrDefault(selectedSource) ?? Inherit : BaseDoubleTapBinding(selectedSource)
-            : editingShift ? shiftBindings.GetValueOrDefault(selectedSource) ?? Inherit : BaseBinding(selectedSource);
+        var map = EditingBindingMap(doubleTap);
+        string current = editingAppProfile != null
+            ? map.TryGetValue(selectedSource, out var appValue)
+                ? appValue == AppBaseLayer ? Inherit : appValue
+                : UseGlobalBinding
+            : editingShift
+                ? map.GetValueOrDefault(selectedSource) ?? Inherit
+                : doubleTap ? BaseDoubleTapBinding(selectedSource) : BaseBinding(selectedSource);
         sheetList.SetRows(BuildRows(current, sheetSearch.Value.Trim(), false, selectedSource, 0, doubleTap), keepScroll);
     }
 
     // ── Actions screen ───────────────────────────────────────────────────────────────────────
     Control BuildActionsScreen()
     {
-        var grid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 2 };
+        var grid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2 };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(456)));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(92)));
         grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var heading = new Heading { Title = "Actions", Subtitle = "Browse built-in shortcuts or create reusable actions for your buttons.", Dock = DockStyle.Fill, Margin = Padding.Empty };
-        grid.Controls.Add(heading, 0, 0);
-        grid.SetColumnSpan(heading, 2);
-        grid.Controls.Add(BuildNewActionCard(), 0, 1);
-        grid.Controls.Add(BuildLibraryCard(), 1, 1);
+        grid.Controls.Add(BuildNewActionCard(), 0, 0);
+        grid.Controls.Add(BuildLibraryCard(), 1, 0);
         return grid;
     }
 
@@ -945,10 +1971,9 @@ public sealed class MainForm : Form
         {
             if (row.Tag is not string name) return;
             customActions.RemoveAll(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-            foreach (var key in bindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) bindings.Remove(key);
-            foreach (var key in shiftBindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) shiftBindings.Remove(key);
-            foreach (var key in doubleTapBindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) doubleTapBindings.Remove(key);
-            foreach (var key in shiftDoubleTapBindings.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList()) shiftDoubleTapBindings.Remove(key);
+            foreach (var map in AllBindingMaps())
+                foreach (var key in map.Where(p => p.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key).ToList())
+                    map.Remove(key);
             if (editingActionName?.Equals(name, StringComparison.OrdinalIgnoreCase) == true) ResetActionEditor();
             SaveConfig();
             SyncWheelDiversion(false);
@@ -1123,6 +2148,13 @@ public sealed class MainForm : Form
         int type = typeSeg.SelectedIndex;
 
         if (name.Length == 0) { ShowNote("Give the action a name first.", UI.Danger); nameField.FocusInput(); return; }
+        if (name.Equals(Inherit, StringComparison.OrdinalIgnoreCase) ||
+            name.Equals(UseGlobalBinding, StringComparison.OrdinalIgnoreCase))
+        {
+            ShowNote("That name is reserved for binding inheritance.", UI.Danger);
+            nameField.FocusInput();
+            return;
+        }
         if (actions.ContainsKey(name)) { ShowNote($"“{name}” is already a built-in action. Pick another name.", UI.Danger); nameField.FocusInput(); return; }
         if (customActions.Any(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase) &&
                                    !a.Name.Equals(editingActionName, StringComparison.OrdinalIgnoreCase)))
@@ -1148,14 +2180,9 @@ public sealed class MainForm : Form
         string? previousName = editingActionName;
         if (previousName != null && !previousName.Equals(name, StringComparison.OrdinalIgnoreCase))
         {
-            foreach (var binding in bindings.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
-                bindings[binding.Key] = name;
-            foreach (var binding in shiftBindings.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
-                shiftBindings[binding.Key] = name;
-            foreach (var binding in doubleTapBindings.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
-                doubleTapBindings[binding.Key] = name;
-            foreach (var binding in shiftDoubleTapBindings.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
-                shiftDoubleTapBindings[binding.Key] = name;
+            foreach (var map in AllBindingMaps())
+                foreach (var binding in map.Where(p => p.Value.Equals(previousName, StringComparison.OrdinalIgnoreCase)).ToList())
+                    map[binding.Key] = name;
         }
         customActions.RemoveAll(a => a.Name.Equals(previousName ?? name, StringComparison.OrdinalIgnoreCase));
         customActions.Add(new CustomAction(name, type, mouse, key, command));
@@ -1189,7 +2216,13 @@ public sealed class MainForm : Form
             // A layer switch needs a diverted button that has a press and a release: not the wheel, not left/right click.
             bool cannotShift = forDoubleTap || forSource is ScrollUp or ScrollDown or "Left click" or "Right click";
             if (editingShift || cannotShift) all.RemoveAll(a => a.Name == ShiftHold);
-            if (editingShift)
+            if (editingAppProfile != null)
+            {
+                all.Insert(0, new ActionDef(UseGlobalBinding, "Layers", "Layer", "Use this button's global binding", null, null));
+                if (editingShift)
+                    all.Insert(1, new ActionDef(Inherit, "Layers", "Layer", "Use this app profile's base-layer action", null, null));
+            }
+            else if (editingShift)
                 all.Insert(0, new ActionDef(Inherit, "Layers", "Layer", "Do whatever this button does on the base layer", null, null));
         }
         all = all.Where(a => filter.Length == 0 || UI.Has(a.Name, filter) || UI.Has(a.Category, filter) || UI.Has(a.Detail, filter)).ToList();
@@ -1210,45 +2243,62 @@ public sealed class MainForm : Form
         return rows;
     }
 
-    string GetDisplayedMapping(string source) =>
-        editingShift && shiftBindings.TryGetValue(source, out var over) ? over : BaseBinding(source);
-
-    string GetDisplayedDoubleTapMapping(string source) =>
-        editingShift && shiftDoubleTapBindings.TryGetValue(source, out var over) ? over : BaseDoubleTapBinding(source);
-
-    bool IsInheritedInShift(string source) => editingShift && !shiftBindings.ContainsKey(source);
-
-    // ── remapping toggle ─────────────────────────────────────────────────────────────────────
-    async void OnRemapToggled(bool enable)
+    string GetDisplayedMapping(string source)
     {
-        if (toggling) return;
-        toggling = true;
-        remapSwitch.Busy = true;
-        try
+        var profile = EditingAppProfile();
+        if (editingShift)
         {
-            if (!enable) ReleaseAllHeldTargets();
-            bool ok = hidpp != null && await hidpp.SetInterceptionAsync(enable);
-            if (ok)
-            {
-                running = enable;
-                SetStatus(running ? "Custom button actions are on." : "Custom buttons are off. The MX Ergo buttons behave natively.");
-                SyncWheelDiversion(false);
-            }
-            else SetStatus("Couldn't change button interception. Is the MX Ergo connected?");
+            if (profile != null && profile.ShiftBindings.TryGetValue(source, out var appOver))
+                return appOver == AppBaseLayer ? AppBaseBinding(source, profile) : appOver;
+            if (shiftBindings.TryGetValue(source, out var globalOver)) return globalOver;
         }
-        catch (Exception ex) { SetStatus("Couldn't change button interception: " + ex.Message); }
-        finally
+        return AppBaseBinding(source, profile);
+    }
+
+    string GetDisplayedDoubleTapMapping(string source)
+    {
+        var profile = EditingAppProfile();
+        if (editingShift)
         {
-            toggling = false;
-            remapSwitch.Busy = false;
-            remapSwitch.Checked = running;
+            if (profile != null && profile.ShiftDoubleTapBindings.TryGetValue(source, out var appOver))
+                return appOver == AppBaseLayer ? AppBaseDoubleTapBinding(source, profile) : appOver;
+            if (shiftDoubleTapBindings.TryGetValue(source, out var globalOver)) return globalOver;
         }
+        return AppBaseDoubleTapBinding(source, profile);
+    }
+
+    bool IsMappingInherited(string source) => editingAppProfile != null
+        ? !EditingBindingMap(false).ContainsKey(source)
+        : editingShift && !shiftBindings.ContainsKey(source);
+
+    AppBindingProfile? EditingAppProfile() =>
+        editingAppProfile != null && appProfiles.TryGetValue(editingAppProfile, out var profile) ? profile : null;
+
+    Dictionary<string, string> EditingBindingMap(bool doubleTap)
+    {
+        var profile = EditingAppProfile();
+        if (profile == null)
+            return editingShift
+                ? doubleTap ? shiftDoubleTapBindings : shiftBindings
+                : doubleTap ? doubleTapBindings : bindings;
+        return editingShift
+            ? doubleTap ? profile.ShiftDoubleTapBindings : profile.ShiftBindings
+            : doubleTap ? profile.DoubleTapBindings : profile.Bindings;
     }
 
     // ── button handling ──────────────────────────────────────────────────────────────────────
     // Which action a source runs right now: the shift layer's override while any shift button is held, else the base.
-    string ResolveBinding(string source) =>
-        shiftHolders.Count > 0 && shiftBindings.TryGetValue(source, out var over) ? over : BaseBinding(source);
+    string ResolveBinding(string source, string? processName)
+    {
+        var profile = AppProfileFor(processName);
+        if (shiftHolders.Count > 0)
+        {
+            if (profile != null && profile.ShiftBindings.TryGetValue(source, out var appOver))
+                return appOver == AppBaseLayer ? AppBaseBinding(source, profile) : appOver;
+            if (shiftBindings.TryGetValue(source, out var globalOver)) return globalOver;
+        }
+        return AppBaseBinding(source, profile);
+    }
 
     void HandleButton(string source, bool pressed)
     {
@@ -1270,7 +2320,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (!running || toggling || activeMouseTargets.ContainsKey(source) || pendingLeftClicks.ContainsKey(source) ||
+        if (activeMouseTargets.ContainsKey(source) || pendingLeftClicks.ContainsKey(source) ||
             shiftHolders.Contains(source) || buttonPresses.ContainsKey(source)) return;
 
         if (pendingTaps.TryGetValue(source, out var pending))
@@ -1284,8 +2334,9 @@ public sealed class MainForm : Form
 
         // Resolved once, at press time, so the release below always undoes what this press did even if the
         // layer changed while the button was held.
-        string actionName = ResolveBinding(source);
-        string doubleTapAction = ResolveDoubleTapBinding(source);
+        string? processName = ForegroundProcessName();
+        string actionName = ResolveBinding(source, processName);
+        string doubleTapAction = ResolveDoubleTapBinding(source, processName);
         if (actionName == ShiftHold)
         {
             if (shiftHolders.Count == 0) SetStatus("Shift layer active.");
@@ -1493,8 +2544,7 @@ public sealed class MainForm : Form
         int dir = Math.Sign(delta);
         string source = dir > 0 ? ScrollUp : ScrollDown;
 
-        // Not remapping (switched off, or mid-toggle): behave like an ordinary wheel.
-        string action = !running || toggling ? source : ResolveBinding(source);
+        string action = ResolveBinding(source, ForegroundProcessName());
 
         if (action == ScrollUp || action == ScrollDown)
         {
@@ -1524,11 +2574,18 @@ public sealed class MainForm : Form
     bool WheelNeeded()
     {
         if (invertScroll || smoothScrolling) return true;
-        bool shiftReachable = DivertedButtons.Any(b => BaseBinding(b) == ShiftHold);
+        bool shiftReachable = DivertedButtons.Any(b =>
+            BaseBinding(b) == ShiftHold || appProfiles.Values.Any(profile => AppBaseBinding(b, profile) == ShiftHold));
         foreach (var source in new[] { ScrollUp, ScrollDown })
         {
             if (BaseBinding(source) != source) return true;
             if (shiftReachable && shiftBindings.TryGetValue(source, out var over) && over != source) return true;
+            foreach (var profile in appProfiles.Values)
+            {
+                if (AppBaseBinding(source, profile) != source) return true;
+                if (shiftReachable && profile.ShiftBindings.TryGetValue(source, out var appOver) &&
+                    appOver != source && appOver != AppBaseLayer) return true;
+            }
         }
         return false;
     }
@@ -1570,7 +2627,7 @@ public sealed class MainForm : Form
                 wheelSyncAgain = false;
                 var dev = hidpp;
                 if (dev == null) break;
-                bool need = (running && WheelNeeded()) || invertScroll || smoothScrolling;
+                bool need = WheelNeeded() || invertScroll || smoothScrolling;
                 bool ok = await dev.SetWheelDiversionAsync(need);
                 if (need && warn && badge.State == BadgeState.Connected)
                 {
@@ -1776,8 +2833,124 @@ public sealed class MainForm : Form
     string BaseDoubleTapBinding(string source) =>
         doubleTapBindings.TryGetValue(source, out var v) ? v : "Unassigned";
 
-    string ResolveDoubleTapBinding(string source) =>
-        shiftHolders.Count > 0 && shiftDoubleTapBindings.TryGetValue(source, out var over) ? over : BaseDoubleTapBinding(source);
+    string AppBaseBinding(string source, AppBindingProfile? profile) =>
+        profile != null && profile.Bindings.TryGetValue(source, out var appOver) ? appOver : BaseBinding(source);
+
+    string AppBaseDoubleTapBinding(string source, AppBindingProfile? profile) =>
+        profile != null && profile.DoubleTapBindings.TryGetValue(source, out var appOver) ? appOver : BaseDoubleTapBinding(source);
+
+    AppBindingProfile? AppProfileFor(string? processName)
+    {
+        if (runningAppProfileKeys.Count > 0) return runningAppProfile;
+        AppBindingProfile? focused = processName != null && appProfiles.TryGetValue(processName, out var profile)
+            ? profile
+            : null;
+        return focused;
+    }
+
+    string ResolveDoubleTapBinding(string source, string? processName)
+    {
+        var profile = AppProfileFor(processName);
+        if (shiftHolders.Count > 0)
+        {
+            if (profile != null && profile.ShiftDoubleTapBindings.TryGetValue(source, out var appOver))
+                return appOver == AppBaseLayer ? AppBaseDoubleTapBinding(source, profile) : appOver;
+            if (shiftDoubleTapBindings.TryGetValue(source, out var globalOver)) return globalOver;
+        }
+        return AppBaseDoubleTapBinding(source, profile);
+    }
+
+    string? ForegroundProcessName()
+    {
+        IntPtr window = GetForegroundWindow();
+        if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out uint processId) == 0 || processId == 0)
+            return null;
+
+        string? windowAppId = GetWindowAppUserModelId(window);
+        windowAppId ??= GetApplicationIdForProcess(processId);
+        if (windowAppId != null && appProfiles.ContainsKey(windowAppId))
+            return windowAppId;
+
+        try
+        {
+            using var process = Process.GetProcessById((int)processId);
+            if (IsSystemHostProcess(process.ProcessName))
+            {
+                string? childAppId = null;
+                EnumChildWindows(window, (child, _) =>
+                {
+                    if (GetWindowThreadProcessId(child, out uint childProcessId) == 0 || childProcessId == 0 ||
+                        childProcessId == processId)
+                        return true;
+                    string? childId = GetApplicationIdForProcess(childProcessId);
+                    if (childId == null || !appProfiles.ContainsKey(childId))
+                        return true;
+                    childAppId = childId;
+                    return false;
+                }, IntPtr.Zero);
+                return childAppId;
+            }
+            return process.ProcessName;
+        }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (Win32Exception) { return null; }
+    }
+
+    static string? GetWindowAppUserModelId(IntPtr window)
+    {
+        IPropertyStore? store = null;
+        NativePropVariant value = default;
+        try
+        {
+            Guid iid = typeof(IPropertyStore).GUID;
+            if (SHGetPropertyStoreForWindow(window, ref iid, out store) < 0 || store == null)
+                return null;
+
+            var key = new NativePropertyKey(
+                new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5);
+            if (store.GetValue(ref key, out value) < 0 || value.Type != 31 || value.StringPointer == IntPtr.Zero)
+                return null;
+            return Marshal.PtrToStringUni(value.StringPointer);
+        }
+        catch (COMException) { return null; }
+        finally
+        {
+            if (value.Type != 0) PropVariantClear(ref value);
+            if (store != null && Marshal.IsComObject(store)) Marshal.ReleaseComObject(store);
+        }
+    }
+
+    static string? GetApplicationIdForProcess(uint processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById((int)processId);
+            var value = new StringBuilder(512);
+            uint length = (uint)value.Capacity;
+            return GetApplicationUserModelId(process.Handle, ref length, value) == 0
+                ? value.ToString()
+                : null;
+        }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (Win32Exception) { return null; }
+    }
+
+    IEnumerable<Dictionary<string, string>> AllBindingMaps()
+    {
+        yield return bindings;
+        yield return shiftBindings;
+        yield return doubleTapBindings;
+        yield return shiftDoubleTapBindings;
+        foreach (var profile in appProfiles.Values)
+        {
+            yield return profile.Bindings;
+            yield return profile.ShiftBindings;
+            yield return profile.DoubleTapBindings;
+            yield return profile.ShiftDoubleTapBindings;
+        }
+    }
 
     Dictionary<string, ActionDef> GetActionMap()
     {
@@ -1790,14 +2963,9 @@ public sealed class MainForm : Form
     void PruneBindings()
     {
         var known = GetActionMap();
-        foreach (var key in bindings.Where(p => !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
-            bindings.Remove(key);
-        foreach (var key in shiftBindings.Where(p => !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
-            shiftBindings.Remove(key);
-        foreach (var key in doubleTapBindings.Where(p => !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
-            doubleTapBindings.Remove(key);
-        foreach (var key in shiftDoubleTapBindings.Where(p => !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
-            shiftDoubleTapBindings.Remove(key);
+        foreach (var map in AllBindingMaps())
+            foreach (var key in map.Where(p => p.Value != AppBaseLayer && !known.ContainsKey(p.Value)).Select(p => p.Key).ToList())
+                map.Remove(key);
     }
 
     void BuildActionCatalog()
@@ -1856,7 +3024,7 @@ public sealed class MainForm : Form
     void Add(string name, string category, string kind, string detail) => actions[name] = new ActionDef(name, category, kind, detail, null, null);
 
     // ── persistence ──────────────────────────────────────────────────────────────────────────
-    void SaveConfig()
+    bool SaveConfig()
     {
         try
         {
@@ -1867,13 +3035,19 @@ public sealed class MainForm : Form
                 ShiftBindings = shiftBindings,
                 DoubleTapBindings = doubleTapBindings,
                 ShiftDoubleTapBindings = shiftDoubleTapBindings,
+                AppProfiles = appProfiles,
                 CustomActions = customActions,
                 PointerSpeedPercent = configuredPointerSpeed,
                 InvertScroll = invertScroll,
                 SmoothScrolling = smoothScrolling
             }, new JsonSerializerOptions { WriteIndented = true }));
+            return true;
         }
-        catch { }
+        catch (IOException ex) { SetStatus($"Could not save settings: {ex.Message}"); }
+        catch (UnauthorizedAccessException ex) { SetStatus($"Could not save settings: {ex.Message}"); }
+        catch (JsonException ex) { SetStatus($"Could not save settings: {ex.Message}"); }
+        catch (NotSupportedException ex) { SetStatus($"Could not save settings: {ex.Message}"); }
+        return false;
     }
 
     void LoadConfig()
@@ -1886,6 +3060,20 @@ public sealed class MainForm : Form
             if (c?.ShiftBindings != null) foreach (var x in c.ShiftBindings) shiftBindings[x.Key] = x.Value;
             if (c?.DoubleTapBindings != null) foreach (var x in c.DoubleTapBindings) doubleTapBindings[x.Key] = x.Value;
             if (c?.ShiftDoubleTapBindings != null) foreach (var x in c.ShiftDoubleTapBindings) shiftDoubleTapBindings[x.Key] = x.Value;
+            if (c?.AppProfiles != null)
+            {
+                foreach (var entry in c.AppProfiles)
+                {
+                    if (entry.Value == null) continue;
+                    var profile = new AppBindingProfile();
+                    CopyBindings(entry.Value.Bindings, profile.Bindings);
+                    CopyBindings(entry.Value.ShiftBindings, profile.ShiftBindings);
+                    CopyBindings(entry.Value.DoubleTapBindings, profile.DoubleTapBindings);
+                    CopyBindings(entry.Value.ShiftDoubleTapBindings, profile.ShiftDoubleTapBindings);
+                    profile.ActivationCondition = entry.Value.ActivationCondition;
+                    appProfiles[entry.Key] = profile;
+                }
+            }
             if (c?.CustomActions != null) customActions.AddRange(c.CustomActions);
             if (c?.PointerSpeedPercent is >= 0 and <= 100) configuredPointerSpeed = c.PointerSpeedPercent;
             invertScroll = c?.InvertScroll ?? false;
@@ -1893,10 +3081,61 @@ public sealed class MainForm : Form
         }
         catch { }
     }
+
+    static void CopyBindings(Dictionary<string, string>? source, Dictionary<string, string> target)
+    {
+        if (source == null) return;
+        foreach (var binding in source) target[binding.Key] = binding.Value;
+    }
 }
 
 sealed record ButtonPress(string ActionName, string? DoubleTapActionName, bool IsDoubleTap, bool IsImmediate);
 sealed record PendingTap(string ActionName, string DoubleTapActionName, bool SingleActionAlreadyExecuted, System.Windows.Forms.Timer Timer);
+
+[StructLayout(LayoutKind.Sequential)]
+struct NativePropertyKey(Guid formatId, uint propertyId)
+{
+    public Guid FormatId = formatId;
+    public uint PropertyId = propertyId;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+struct NativePropVariant
+{
+    public ushort Type;
+    public ushort Reserved1;
+    public ushort Reserved2;
+    public ushort Reserved3;
+    public IntPtr StringPointer;
+}
+
+[ComImport]
+[Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IPropertyStore
+{
+    [PreserveSig] int GetCount(out uint count);
+    [PreserveSig] int GetAt(uint index, out NativePropertyKey key);
+    [PreserveSig] int GetValue(ref NativePropertyKey key, out NativePropVariant value);
+    [PreserveSig] int SetValue(ref NativePropertyKey key, ref NativePropVariant value);
+    [PreserveSig] int Commit();
+}
+
+[StructLayout(LayoutKind.Sequential)]
+struct NativeSize(int width, int height)
+{
+    public int Width = width;
+    public int Height = height;
+}
+
+[ComImport]
+[Guid("BCC18B79-BA16-442F-80C4-8A59C30C463B")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IShellItemImageFactory
+{
+    [PreserveSig]
+    int GetImage(NativeSize size, uint flags, out IntPtr bitmap);
+}
 
 public record ActionDef(string Name, string Category, string Kind, string Detail, int? CustomType, string? Target, string? Command = null);
 
@@ -1917,8 +3156,20 @@ public sealed class Config
     public Dictionary<string, string> ShiftBindings { get; set; } = new();   // absent in older configs: loads empty
     public Dictionary<string, string> DoubleTapBindings { get; set; } = new();
     public Dictionary<string, string> ShiftDoubleTapBindings { get; set; } = new();
+    public Dictionary<string, AppBindingProfile> AppProfiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<CustomAction> CustomActions { get; set; } = new();
     public int? PointerSpeedPercent { get; set; }
     public bool? InvertScroll { get; set; }
     public bool? SmoothScrolling { get; set; }
 }
+
+public sealed class AppBindingProfile
+{
+    public Dictionary<string, string> Bindings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> ShiftBindings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> DoubleTapBindings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> ShiftDoubleTapBindings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public AppProfileActivationCondition ActivationCondition { get; set; }
+}
+
+public enum AppProfileActivationCondition { Focused, WhileRunning }

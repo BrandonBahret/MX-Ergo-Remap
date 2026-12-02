@@ -93,7 +93,7 @@ internal static class UI
             TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
 }
 
-internal enum Glyph { Mouse, Bolt, Search, Close, Plus, Check, Settings }
+internal enum Glyph { Mouse, Bolt, Search, Close, Plus, Check, Settings, Global, Refresh }
 
 /// <summary>Line icons drawn with paths, so they scale with DPI and never depend on installed fonts.</summary>
 internal static class Icons
@@ -140,6 +140,16 @@ internal static class Icons
                 g.DrawLine(pen, P(.12f, .70f), P(.88f, .70f));
                 g.DrawEllipse(pen, x + w * .34f, y + h * .18f, w * .24f, h * .24f);
                 g.DrawEllipse(pen, x + w * .58f, y + h * .58f, w * .24f, h * .24f);
+                break;
+            case Glyph.Global:
+                g.DrawEllipse(pen, x + w * .14f, y + h * .14f, w * .26f, h * .26f);
+                g.DrawEllipse(pen, x + w * .60f, y + h * .14f, w * .26f, h * .26f);
+                g.DrawEllipse(pen, x + w * .14f, y + h * .60f, w * .26f, h * .26f);
+                g.DrawEllipse(pen, x + w * .60f, y + h * .60f, w * .26f, h * .26f);
+                break;
+            case Glyph.Refresh:
+                g.DrawArc(pen, x + w * .18f, y + h * .18f, w * .64f, h * .64f, 35, 285);
+                g.DrawLines(pen, new[] { P(.76f, .08f), P(.88f, .36f), P(.58f, .34f) });
                 break;
         }
         g.SmoothingMode = old;
