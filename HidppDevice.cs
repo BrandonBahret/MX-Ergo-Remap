@@ -12,9 +12,9 @@ namespace ErgoControl;
 /// MX Ergo HID++ transport. It opens only the Logitech receiver's short and long
 /// vendor HID collections (usage page FF00, usages 0001 and 0002), never a system-wide mouse hook.
 ///
-/// Threading model: after initialization the event-reader loop is the ONLY code that
-/// reads from the HID stream. Runtime commands (SetInterceptionAsync) write under
-/// ioGate and receive their acknowledgement from the reader loop via a pending-ack slot.
+/// Threading model: after initialization, the long-report stream has one event reader
+/// and a separate short-report stream has one receiver-notification reader. Runtime
+/// commands write under ioGate; long-report acknowledgements are completed by its reader.
 /// </summary>
 public sealed class HidppDevice : IDisposable
 {
@@ -27,7 +27,11 @@ public sealed class HidppDevice : IDisposable
     const ushort PointerSpeedFeature = 0x2205; // device-side pointer-motion scaling
     const byte SetPointerSpeedFunction = 0x11;  // function 1, software ID 1
     const ushort BatteryStatusFeature = 0x1000;
-    const int IdleReconnectMs = 5 * 60 * 1000;
+    const byte ReceiverDeviceIndex = 0xFF, ReceiverWirelessStatusNotification = 0x41;
+    const byte ReceiverNotificationsRegister = 0x00, ReceiverConnectionRegister = 0x02;
+    const int ReceiverWirelessNotificationFlags = 0x000900; // wireless status + software present
+    const int ConnectionProbeIntervalMs = 10 * 1000;
+    const int ConnectionProbeFailureLimit = 2;
     // The event carries one signed byte per notch (+1 / -1). HID convention says positive = scroll up, but that has
     // NOT been verified on this unit. If scroll up/down feel swapped, change this to -1.
     const int WheelUpSign = 1;
@@ -57,8 +61,9 @@ public sealed class HidppDevice : IDisposable
     CancellationTokenSource? cancellation;
     Task? worker;
     FileStream? stream;
-    // Pointer-speed requests use the receiver's short-report collection; replies arrive on the long-report stream.
+    // Pointer-speed requests use the short-report collection; replies arrive on the long-report stream.
     FileStream? pointerSpeedStream;
+    FileStream? receiverStatusStream;
     byte controlsIndex, hostIndex;
     byte pointerSpeedIndex;
     byte batteryIndex;
@@ -66,6 +71,7 @@ public sealed class HidppDevice : IDisposable
     bool batteryCharging;
     volatile int pointerSpeedRaw = 0x0100;
     volatile bool connected;
+    volatile bool receiverNotificationsEnabled;
     volatile bool disposed;
     volatile bool interceptDesired = true;
 
@@ -197,7 +203,7 @@ public sealed class HidppDevice : IDisposable
     async Task<bool> SendAndAwaitAckAsync(FileStream io, byte[] report)
         => await SendAndAwaitResponseAsync(io, report) != null;
 
-    async Task<byte[]?> SendAndAwaitResponseAsync(FileStream io, byte[] report)
+    async Task<byte[]?> SendAndAwaitResponseAsync(FileStream io, byte[] report, CancellationToken token = default)
     {
         var tcs = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (ackLock) { pendingAck = tcs; pendingFeature = report[2]; pendingFunction = report[3]; }
@@ -205,7 +211,7 @@ public sealed class HidppDevice : IDisposable
         {
             await io.WriteAsync(report.AsMemory(0, report.Length));
             await io.FlushAsync();
-            var done = await Task.WhenAny(tcs.Task, Task.Delay(AckTimeoutMs));
+            var done = await Task.WhenAny(tcs.Task, Task.Delay(AckTimeoutMs, token));
             return done == tcs.Task ? tcs.Task.Result : null;
         }
         finally { lock (ackLock) { if (ReferenceEquals(pendingAck, tcs)) pendingAck = null; } }
@@ -374,11 +380,13 @@ public sealed class HidppDevice : IDisposable
                 }
                 stream = candidate;
                 pointerSpeedStream = TryOpenReceiverCollection(ShortReportUsage);
+                receiverStatusStream = TryOpenReceiverCollection(ShortReportUsage);
                 SetStage("Receiver collection opened. Querying MX Ergo features...");
                 if (!await InitializeAsync(candidate, token))
                 {
                     candidate.Dispose(); stream = null;
                     pointerSpeedStream?.Dispose(); pointerSpeedStream = null;
+                    receiverStatusStream?.Dispose(); receiverStatusStream = null;
                     await Task.Delay(1800, token);
                     continue;
                 }
@@ -408,6 +416,8 @@ public sealed class HidppDevice : IDisposable
                     stream = null;
                     try { pointerSpeedStream?.Dispose(); } catch { }
                     pointerSpeedStream = null;
+                    try { receiverStatusStream?.Dispose(); } catch { }
+                    receiverStatusStream = null;
                 }
                 ConnectionChanged?.Invoke(false);
             }
@@ -472,7 +482,69 @@ public sealed class HidppDevice : IDisposable
                 return false;
             }
         }
+        await EnableReceiverConnectionNotificationsAsync(token);
+        if (receiverNotificationsEnabled && receiverStatusStream is FileStream statusIo)
+            await RequestReceiverConnectionScanAsync(statusIo, token);
         return true;
+    }
+
+    async Task EnableReceiverConnectionNotificationsAsync(CancellationToken token)
+    {
+        receiverNotificationsEnabled = false;
+        var io = receiverStatusStream;
+        if (io == null) return;
+
+        var flagsReply = await SendReceiverRegisterAsync(io, 0x81, ReceiverNotificationsRegister, 0, 0, 0, token);
+        if (!IsReceiverRegisterReply(flagsReply, 0x81, ReceiverNotificationsRegister))
+        {
+            SetStage("Could not read Logitech receiver connection-notification flags.");
+            return;
+        }
+
+        int flags = (flagsReply![4] << 16) | (flagsReply[5] << 8) | flagsReply[6];
+        flags |= ReceiverWirelessNotificationFlags;
+        var setReply = await SendReceiverRegisterAsync(
+            io,
+            0x80,
+            ReceiverNotificationsRegister,
+            (byte)(flags >> 16),
+            (byte)(flags >> 8),
+            (byte)flags,
+            token);
+        if (!IsReceiverRegisterReply(setReply, 0x80, ReceiverNotificationsRegister))
+        {
+            SetStage("Could not enable Logitech receiver connection notifications.");
+            return;
+        }
+
+        receiverNotificationsEnabled = true;
+    }
+
+    static bool IsReceiverRegisterReply(byte[]? report, byte subId, byte register) =>
+        report is { Length: >= 7 } &&
+        report[0] == 0x10 &&
+        report[1] == ReceiverDeviceIndex &&
+        report[2] == subId &&
+        report[3] == register;
+
+    static async Task<byte[]?> SendReceiverRegisterAsync(
+        FileStream io,
+        byte subId,
+        byte register,
+        byte value0,
+        byte value1,
+        byte value2,
+        CancellationToken token)
+    {
+        var request = NewShortReport();
+        request[1] = ReceiverDeviceIndex;
+        request[2] = subId;
+        request[3] = register;
+        request[4] = value0;
+        request[5] = value1;
+        request[6] = value2;
+        await WriteReportAsync(io, request, token);
+        return await ReadShortReportAsync(io, token, AckTimeoutMs);
     }
 
     // Optional: pointer speed is a device-side 8.8 fixed-point multiplier (0x0100 = 1x).
@@ -590,32 +662,152 @@ public sealed class HidppDevice : IDisposable
     async Task ReadEventsAsync(FileStream io, CancellationToken token)
     {
         byte[] buffer = new byte[20];
-        while (!token.IsCancellationRequested)
+        using var disconnected = new CancellationTokenSource();
+        using var readCancellation = CancellationTokenSource.CreateLinkedTokenSource(token, disconnected.Token);
+        using var monitorCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var shortIo = receiverStatusStream;
+        var wirelessReader = receiverNotificationsEnabled && shortIo != null
+            ? ReadWirelessStatusAsync(shortIo, io, disconnected, readCancellation.Token)
+            : Task.CompletedTask;
+        var monitor = MonitorConnectionAsync(io, monitorCancellation.Token, disconnected);
+        try
         {
-            using var idleTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            idleTimeout.CancelAfter(IdleReconnectMs);
-            int read;
-            try
+            while (!token.IsCancellationRequested && !disconnected.IsCancellationRequested)
             {
-                read = await io.ReadAsync(buffer.AsMemory(0, buffer.Length), idleTimeout.Token);
+                int read;
+                try
+                {
+                    read = await io.ReadAsync(buffer.AsMemory(0, buffer.Length), readCancellation.Token);
+                }
+                catch (OperationCanceledException) when (disconnected.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (IOException) when (disconnected.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (ObjectDisposedException) when (disconnected.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    return;
+                }
+                if (read <= 0) break;
+                if (read < 4 || buffer[0] != 0x11 || buffer[1] != 0x01) continue;
+                if (TryCompleteAck(buffer, read)) continue;
+                if (batteryIndex != 0 && buffer[2] == batteryIndex && buffer[3] == 0x00)
+                {
+                    ProcessBatteryStatus(buffer, read);
+                    continue;
+                }
+                if (wheelIndex != 0 && buffer[2] == wheelIndex && buffer[3] == 0x00) { ProcessWheel(buffer, read); continue; }
+                if (buffer[2] != controlsIndex || buffer[3] != 0x00) continue;
+                ProcessSnapshot(buffer, read);
             }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        }
+
+        finally
+        {
+            readCancellation.Cancel();
+            monitorCancellation.Cancel();
+            await Task.WhenAll(monitor, wirelessReader);
+        }
+    }
+
+    async Task RequestReceiverConnectionScanAsync(FileStream io, CancellationToken token)
+    {
+        await ioGate.WaitAsync(token);
+        try
+        {
+            var request = NewShortReport();
+            request[1] = ReceiverDeviceIndex;
+            request[2] = 0x80 | ReceiverConnectionRegister;
+            request[3] = 0x00;
+            request[4] = 0x02;
+            await WriteReportAsync(io, request, token);
+        }
+        finally { ioGate.Release(); }
+    }
+
+    async Task ReadWirelessStatusAsync(
+        FileStream shortIo,
+        FileStream longIo,
+        CancellationTokenSource disconnected,
+        CancellationToken token)
+    {
+        byte[] report = new byte[7];
+        try
+        {
+            while (!token.IsCancellationRequested)
             {
-                SetStage("No HID++ reports received for five minutes; reconnecting to the receiver...");
+                int offset = 0;
+                while (offset < report.Length)
+                {
+                    int read = await shortIo.ReadAsync(report.AsMemory(offset, report.Length - offset), token);
+                    if (read <= 0) return;
+                    offset += read;
+                }
+
+                if (report[0] != 0x10 ||
+                    report[1] != 0x01 ||
+                    report[2] != ReceiverWirelessStatusNotification ||
+                    report[3] == 0x00 ||
+                    (report[4] & 0x40) == 0)
+                    continue;
+
+                SetStage("MX Ergo disconnected from the Logitech receiver.");
+                disconnected.Cancel();
+                connected = false;
+                ConnectionChanged?.Invoke(false);
+                longIo.Dispose();
                 return;
             }
-            if (read <= 0) break;
-            if (read < 4 || buffer[0] != 0x11 || buffer[1] != 0x01) continue;
-            if (TryCompleteAck(buffer, read)) continue;
-            if (batteryIndex != 0 && buffer[2] == batteryIndex && buffer[3] == 0x00)
-            {
-                ProcessBatteryStatus(buffer, read);
-                continue;
-            }
-            if (wheelIndex != 0 && buffer[2] == wheelIndex && buffer[3] == 0x00) { ProcessWheel(buffer, read); continue; }
-            if (buffer[2] != controlsIndex || buffer[3] != 0x00) continue;
-            ProcessSnapshot(buffer, read);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (IOException) when (disconnected.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (disconnected.IsCancellationRequested) { }
+    }
+
+    async Task MonitorConnectionAsync(FileStream io, CancellationToken token, CancellationTokenSource disconnected)
+    {
+        int failures = 0;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                await Task.Delay(ConnectionProbeIntervalMs, token);
+                if (await ProbeConnectionAsync(io, token))
+                {
+                    failures = 0;
+                    continue;
+                }
+
+                if (++failures < ConnectionProbeFailureLimit) continue;
+                SetStage("MX Ergo stopped responding; reconnecting to the receiver...");
+                disconnected.Cancel();
+                connected = false;
+                ConnectionChanged?.Invoke(false);
+                io.Dispose();
+                return;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    async Task<bool> ProbeConnectionAsync(FileStream io, CancellationToken token)
+    {
+        await ioGate.WaitAsync(token);
+        try
+        {
+            if (!connected || stream != io) return false;
+            var request = NewReport();
+            request[2] = controlsIndex;
+            request[3] = 0x01; // Read the control count from the paired mouse, not receiver host state.
+            var response = await SendAndAwaitResponseAsync(io, request, token);
+            return response is { Length: >= 6 } && response[4] != 0;
+        }
+        catch (IOException) { return false; }
+        catch (ObjectDisposedException) { return false; }
+        finally { ioGate.Release(); }
     }
 
     // Wheel-movement event (feature 0x2130, event 0): byte 4 = signed delta in notches, one report per notch.
@@ -685,6 +877,25 @@ public sealed class HidppDevice : IDisposable
                 int n = await io.ReadAsync(report.AsMemory(offset, report.Length - offset), timeout.Token);
                 if (n <= 0) return null;
                 offset += n;
+            }
+            return report;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
+    }
+
+    static async Task<byte[]?> ReadShortReportAsync(FileStream io, CancellationToken token, int timeoutMs)
+    {
+        byte[] report = new byte[7];
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(timeoutMs);
+        int offset = 0;
+        try
+        {
+            while (offset < report.Length)
+            {
+                int read = await io.ReadAsync(report.AsMemory(offset, report.Length - offset), timeout.Token);
+                if (read <= 0) return null;
+                offset += read;
             }
             return report;
         }
@@ -764,6 +975,7 @@ public sealed class HidppDevice : IDisposable
         disposed = true;
         var io = stream;
         var pointerIo = pointerSpeedStream;
+        var statusIo = receiverStatusStream;
         try { cancellation?.Cancel(); } catch { }          // 1. stop the reader
         try { ClearPressed(); } catch { }                   // 2. release pressed-button state
         if (io != null && controlsIndex != 0)               // 3. restore all six, best effort
@@ -775,7 +987,9 @@ public sealed class HidppDevice : IDisposable
         }
         try { io?.Dispose(); } catch { }                    // 4. only now close the stream
         try { pointerIo?.Dispose(); } catch { }
+        try { statusIo?.Dispose(); } catch { }
         pointerSpeedStream = null;
+        receiverStatusStream = null;
         try { worker?.Wait(700); } catch { }
         try { cancellation?.Dispose(); } catch { }          // 5. sync resources
         try { ioGate.Dispose(); } catch { }
