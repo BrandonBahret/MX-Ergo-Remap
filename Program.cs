@@ -108,7 +108,6 @@ public sealed class MainForm : Form
     };
 
     static readonly string[] CategoryOrder = { "Layers", "Recommended", "Media", "Mouse", "Keyboard", "Windows", "Utility", "Custom actions" };
-    static readonly string[] TargetNames = { "Left mouse button", "Right mouse button", "Middle mouse button" };
 
     // ── UI ───────────────────────────────────────────────────────────────────────────────────
     string currentScreen = "Buttons";
@@ -121,8 +120,8 @@ public sealed class MainForm : Form
 
     ConnectionBadge badge = null!;
     FooterBar footer = null!;
-    NavItem navButtons = null!, navPointScroll = null!, navActions = null!, navSettings = null!;
-    Control buttonsScreen = null!, pointScrollScreen = null!, actionsScreen = null!, settingsScreen = null!;
+    NavItem navButtons = null!, navActions = null!, navSettings = null!;
+    Control buttonsScreen = null!, actionsScreen = null!, settingsScreen = null!;
     Control appProfilesScreen = null!;
     TableLayoutPanel contentHost = null!;
     MouseView mouseView = null!;
@@ -143,7 +142,12 @@ public sealed class MainForm : Form
     TextField librarySearch = null!;
     TextField nameField = null!, shortcutField = null!, commandField = null!;
     BufferedTable shortcutEntry = null!;
-    Segmented typeSeg = null!, targetSeg = null!, layerSeg = null!;
+    Segmented layerSeg = null!;
+    ChoiceCards typeChoice = null!;
+    KeyCaps keyCaps = null!;
+    BufferedTable shortcutBlock = null!;
+    TextLabel editorTitle = null!;
+    Btn testButton = null!, assignButton = null!;
     Segmented libraryScope = null!;
     Segmented scrollDirection = null!;
     RangeSlider pointerSpeedSlider = null!;
@@ -435,15 +439,12 @@ public sealed class MainForm : Form
             Padding = Padding.Empty, Margin = Padding.Empty, BackColor = UI.Bg
         };
         navButtons = new NavItem("Buttons", Glyph.Mouse) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
-        navPointScroll = new NavItem("Point and scroll", Glyph.Mouse) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
         navActions = new NavItem("Actions", Glyph.Bolt) { Width = UI.Px(184), Margin = new Padding(0, 0, 0, UI.Px(4)) };
         navSettings = new NavItem("Settings", Glyph.Settings) { Width = UI.Px(184), Margin = Padding.Empty };
         navButtons.Click += (_, _) => ShowScreen("Buttons");
-        navPointScroll.Click += (_, _) => ShowScreen("Point and scroll");
         navActions.Click += (_, _) => ShowScreen("Actions");
         navSettings.Click += (_, _) => ShowScreen("Settings");
         nav.Controls.Add(navButtons);
-        nav.Controls.Add(navPointScroll);
         nav.Controls.Add(navActions);
         nav.Controls.Add(navSettings);
 
@@ -459,7 +460,6 @@ public sealed class MainForm : Form
         side.Controls.Add(closeApp, 0, 1);
 
         buttonsScreen = BuildButtonsScreen();
-        pointScrollScreen = BuildPointScrollScreen();
         actionsScreen = BuildActionsScreen();
         settingsScreen = BuildSettingsScreen();
         appProfilesScreen = BuildAppProfilesScreen();
@@ -476,7 +476,7 @@ public sealed class MainForm : Form
         contentHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         contentHost.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
         contentHost.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        foreach (Control screen in new[] { buttonsScreen, pointScrollScreen, actionsScreen, settingsScreen })
+        foreach (Control screen in new[] { buttonsScreen, actionsScreen, settingsScreen })
         {
             screen.Dock = DockStyle.Fill;
             contentHost.Controls.Add(screen, 0, 0);
@@ -513,11 +513,9 @@ public sealed class MainForm : Form
 
         currentScreen = screen;
         navButtons.Selected = screen == "Buttons";
-        navPointScroll.Selected = screen == "Point and scroll";
         navActions.Selected = screen == "Actions";
         navSettings.Selected = screen == "Settings";
         buttonsScreen.Visible = screen == "Buttons";
-        pointScrollScreen.Visible = screen == "Point and scroll";
         actionsScreen.Visible = screen == "Actions";
         settingsScreen.Visible = screen == "Settings";
         if (screen == "Actions") RefreshLibrary();
@@ -1527,39 +1525,42 @@ public sealed class MainForm : Form
         if (saved) SetStatus("All bindings reset to their defaults.");
     }
 
-    Control BuildSettingsScreen()
+    // One label + description on the left, the control on the right, hairline between rows.
+    static BufferedTable SettingRow(string title, string description, Control control, int controlWidth, bool last = false)
     {
-        var grid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, UI.F(72)));
-        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-
-        var heading = new Heading
+        var row = new BufferedTable
         {
-            Title = "Settings",
-            Dock = DockStyle.Fill,
-            Margin = Padding.Empty
+            ColumnCount = 2, RowCount = 1, BackColor = UI.Surface,
+            BottomBorder = !last, Padding = new Padding(0, 0, 0, 1)
         };
-        var card = new Card
-        {
-            Dock = DockStyle.Fill,
-            Margin = new Padding(UI.Px(32), 0, UI.Px(32), UI.Px(32)),
-            Padding = new Padding(UI.Px(24))
-        };
-        var content = Column(UI.Surface);
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(controlWidth)));
+        row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var reset = new Btn("Reset bindings to defaults", BtnKind.Secondary);
-        reset.Click += (_, _) => ResetBindings();
-        AddRow(content, new Panel { BackColor = UI.Surface }, 0);
-        AddRow(content, reset, 40, null, false);
+        var text = Column(UI.Surface);
+        AddRow(text, new Panel { BackColor = UI.Surface }, 0);
+        AddRow(text, new TextLabel(title, 10f, true) { AutoFit = false }, 24);
+        AddRow(text, new TextLabel(description, 9f, false, UI.TextDim) { AutoFit = false }, 20);
+        AddRow(text, new Panel { BackColor = UI.Surface }, 0);
+        text.Dock = DockStyle.Fill;
+        text.Margin = Padding.Empty;
 
-        card.Controls.Add(content);
-        grid.Controls.Add(heading, 0, 0);
-        grid.Controls.Add(card, 0, 1);
-        return grid;
+        control.Margin = new Padding(UI.Px(16), 0, 0, 0);
+        row.Controls.Add(text, 0, 0);
+        row.Controls.Add(control, 1, 0);
+        return row;
     }
 
-    Control BuildPointScrollScreen()
+    static Card SettingsCard(params Control[] rows)
+    {
+        var card = new Card { Padding = new Padding(UI.Px(24), UI.Px(2), UI.Px(24), UI.Px(2)), HonorPadding = true };
+        var stack = Column(UI.Surface);
+        foreach (var r in rows) AddRow(stack, r, 80);
+        card.Controls.Add(stack);
+        return card;
+    }
+
+    Control BuildSettingsScreen()
     {
         var grid = new BufferedTable { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -1568,59 +1569,35 @@ public sealed class MainForm : Form
 
         var heading = new Heading
         {
-            Title = "Point and scroll",
-            Subtitle = "Adjust pointer speed and scrolling behavior.",
+            Title = "Settings",
+            Subtitle = "Pointer, scrolling and reset options for your MX Ergo.",
             Dock = DockStyle.Fill,
             Margin = Padding.Empty
         };
 
-        var cards = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2 };
-        cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-
-        var pointerCard = new Card
-        {
-            Dock = DockStyle.Fill,
-            Margin = new Padding(UI.Px(32), 0, UI.Px(12), UI.Px(32)),
-            Padding = new Padding(UI.Px(24))
-        };
-        var pointerContent = Column(UI.Surface);
-        AddRow(pointerContent, new TextLabel("Pointer speed", 12f, true), 36);
-        pointerSpeedValue = new TextLabel($"{pointerSpeedPercent}%", 10f, true, UI.Accent);
-        AddRow(pointerContent, pointerSpeedValue, 24, null, false);
-        pointerSpeedSlider = new RangeSlider { Value = pointerSpeedPercent };
+        // Pointer speed: slider with the live percentage beside it.
+        pointerSpeedValue = new TextLabel($"{pointerSpeedPercent}%", 10f, true, UI.Accent) { Anchor = AnchorStyles.Right, Margin = new Padding(UI.Px(10), 0, 0, 0) };
+        pointerSpeedSlider = new RangeSlider { Value = pointerSpeedPercent, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = Padding.Empty };
         pointerSpeedSlider.ValueChanged += (_, _) =>
         {
             if (!suppressPointerSpeedChange) ChangePointerSpeed(pointerSpeedSlider.Value);
         };
-        AddRow(pointerContent, pointerSpeedSlider, 36);
-        var pointerNote = new TextLabel("Adjusted on the MX Ergo itself; the Windows pointer-speed setting is unchanged.", 9.5f, false, UI.TextDim)
-        {
-            AutoFit = false,
-            Wrap = true,
-            Dock = DockStyle.Fill
-        };
-        AddRow(pointerContent, pointerNote, 54);
-        pointerCard.Controls.Add(pointerContent);
+        var speedCell = new BufferedTable { ColumnCount = 2, RowCount = 1, BackColor = UI.Surface, Anchor = AnchorStyles.Left | AnchorStyles.Right, Height = UI.Px(36) };
+        speedCell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        speedCell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(52)));
+        speedCell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        speedCell.Controls.Add(pointerSpeedSlider, 0, 0);
+        speedCell.Controls.Add(pointerSpeedValue, 1, 0);
 
-        var scrollCard = new Card
-        {
-            Dock = DockStyle.Fill,
-            Margin = new Padding(UI.Px(12), 0, UI.Px(32), UI.Px(32)),
-            Padding = new Padding(UI.Px(24))
-        };
-        var scrollContent = Column(UI.Surface);
-        AddRow(scrollContent, new TextLabel("Scroll wheel", 12f, true), 36);
-        AddRow(scrollContent, new TextLabel("Scroll direction", 9.5f, true, UI.TextDim), 30);
-        scrollDirection = new Segmented { Items = new[] { "Standard", "Inverted" }, SelectedIndex = invertScroll ? 1 : 0, Dock = DockStyle.Fill };
+        scrollDirection = new Segmented { Items = new[] { "Standard", "Inverted" }, SelectedIndex = invertScroll ? 1 : 0, Anchor = AnchorStyles.Left | AnchorStyles.Right, Height = UI.Px(40) };
         scrollDirection.SelectedIndexChanged += (_, _) =>
         {
             invertScroll = scrollDirection.SelectedIndex == 1;
             SaveConfig();
             SyncWheelDiversion(true);
         };
-        AddRow(scrollContent, scrollDirection, 44, new Padding(0, 0, 0, UI.Px(14)));
-        smoothScrollToggle = new ToggleSwitch("Smooth scrolling") { Checked = smoothScrolling };
+
+        smoothScrollToggle = new ToggleSwitch("") { Checked = smoothScrolling, Anchor = AnchorStyles.Right };
         smoothScrollToggle.UserToggled += enabled =>
         {
             smoothScrolling = enabled;
@@ -1629,20 +1606,33 @@ public sealed class MainForm : Form
             SaveConfig();
             SyncWheelDiversion(true);
         };
-        AddRow(scrollContent, smoothScrollToggle, 38);
-        var smoothNote = new TextLabel("Web pages glide across your screen smoothly as you scroll.", 9.5f, false, UI.TextDim)
-        {
-            AutoFit = false,
-            Wrap = true,
-            Dock = DockStyle.Fill
-        };
-        AddRow(scrollContent, smoothNote, 54);
-        scrollCard.Controls.Add(scrollContent);
 
-        cards.Controls.Add(pointerCard, 0, 0);
-        cards.Controls.Add(scrollCard, 1, 0);
+        var reset = new Btn("Reset to defaults", BtnKind.Secondary) { Anchor = AnchorStyles.Right };
+        reset.Click += (_, _) => ResetBindings();
+
+        var pointerCard = SettingsCard(
+            SettingRow("Pointer speed", "Set on the MX Ergo itself. The Windows setting is unchanged.", speedCell, 340),
+            SettingRow("Scroll direction", "Standard follows the wheel; Inverted reverses it.", scrollDirection, 240),
+            SettingRow("Smooth scrolling", "Pages glide instead of jumping a notch at a time.", smoothScrollToggle, 60, last: true));
+        var resetCard = SettingsCard(
+            SettingRow("Reset bindings", "Put every button, scroll and double-tap binding back to its default. Custom actions are kept.", reset, 190, last: true));
+
+        var stack = Column(UI.Bg);
+        AddRow(stack, new TextLabel("POINTER AND SCROLLING", 8.5f, true, UI.TextFaint) { AutoFit = false }, 26, new Padding(UI.Px(36), 0, 0, UI.Px(4)));
+        AddRow(stack, pointerCard, 250, new Padding(UI.Px(32), 0, 0, UI.Px(24)));
+        AddRow(stack, new TextLabel("RESET", 8.5f, true, UI.TextFaint) { AutoFit = false }, 26, new Padding(UI.Px(36), 0, 0, UI.Px(4)));
+        AddRow(stack, resetCard, 88, new Padding(UI.Px(32), 0, 0, 0));
+        AddRow(stack, new Panel { BackColor = UI.Bg }, 0);
+
+        var body = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2 };
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(800)));
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        stack.Dock = DockStyle.Fill;
+        body.Controls.Add(stack, 0, 0);
+
         grid.Controls.Add(heading, 0, 0);
-        grid.Controls.Add(cards, 0, 1);
+        grid.Controls.Add(body, 0, 1);
         return grid;
     }
 
@@ -1872,33 +1862,41 @@ public sealed class MainForm : Form
 
     Control BuildNewActionCard()
     {
-        var card = new Card { Dock = DockStyle.Fill, Margin = new Padding(UI.Px(32), 0, UI.Px(12), UI.Px(32)), Padding = new Padding(UI.Px(24)) };
+        var card = new Card { Dock = DockStyle.Fill, Margin = new Padding(UI.Px(32), 0, UI.Px(12), UI.Px(32)), Padding = new Padding(UI.Px(22)), HonorPadding = true };
         var t = Column(UI.Surface);
         var label = UI.TextDim;
 
-        AddRow(t, new TextLabel("Create a custom action", 12f, true), 38);
+        editorTitle = new TextLabel("New action", 12f, true);
+        AddRow(t, editorTitle, 40);
 
-        AddRow(t, new TextLabel("Name", 9f, true, label), 28);
-        nameField = new TextField(null, "e.g. Drag click");
+        AddRow(t, new TextLabel("Name", 9f, true, label), 26);
+        nameField = new TextField(null, "e.g. Screenshot region");
         nameField.ValueChanged += (_, _) => UpdateNewActionForm();
-        AddRow(t, nameField, 46, new Padding(0, 0, 0, UI.Px(6)));
+        AddRow(t, nameField, 46, new Padding(0, 0, 0, UI.Px(14)));
 
-        AddRow(t, new TextLabel("Behavior", 9f, true, label), 32);
-        typeSeg = new Segmented { Items = new[] { "Hold", "Click", "Shortcut", "PowerShell" } };
-        typeSeg.SelectedIndexChanged += (_, _) => UpdateNewActionForm();
-        AddRow(t, typeSeg, 46, new Padding(0, 0, 0, UI.Px(6)));
+        AddRow(t, new TextLabel("What should it do?", 9f, true, label), 26);
+        typeChoice = new ChoiceCards
+        {
+            Height = UI.Px(78),
+            Items = new[]
+            {
+                new ChoiceCards.Choice("Keyboard shortcut", "Press a key combination", Glyph.Keyboard),
+                new ChoiceCards.Choice("PowerShell", "Run a command or script", Glyph.Terminal)
+            }
+        };
+        typeChoice.SelectedIndexChanged += (_, _) => UpdateNewActionForm();
+        AddRow(t, typeChoice, 78, new Padding(0, 0, 0, UI.Px(14)));
 
-        targetLabel = new TextLabel("Mouse button", 9f, true, label);
-        AddRow(t, targetLabel, 32);
+        targetLabel = new TextLabel("Shortcut", 9f, true, label);
+        AddRow(t, targetLabel, 26);
 
+        // One input area; the shortcut block or the command field is shown depending on the choice above.
         var swap = new Panel { BackColor = UI.Surface };
-        targetSeg = new Segmented { Items = new[] { "Left", "Right", "Middle" }, Dock = DockStyle.Top };
-        shortcutField = new TextField(null, "e.g. Ctrl + Shift + S") { Dock = DockStyle.Fill, Visible = false };
+
+        shortcutField = new TextField(null, "Type it, e.g. Ctrl + Shift + S");
         shortcutField.ValueChanged += (_, _) => UpdateNewActionForm();
         shortcutField.InputKeyDown += (_, e) => CaptureShortcutKey(e);
-        commandField = new TextField(null, "e.g. Add-Type ...") { Dock = DockStyle.Fill, Visible = false };
-        commandField.ValueChanged += (_, _) => UpdateNewActionForm();
-        recordShortcutButton = new Btn("Record", BtnKind.Secondary) { AutoFit = false, Width = UI.Px(82), Dock = DockStyle.Fill, Visible = false };
+        recordShortcutButton = new Btn("Record", BtnKind.Secondary) { AutoFit = false, Width = UI.Px(82) };
         recordShortcutButton.Click += (_, _) =>
         {
             recordingShortcut = true;
@@ -1906,34 +1904,59 @@ public sealed class MainForm : Form
             shortcutField.FocusInput();
             ShowNote("Press the key or key combination to record it. Press Escape to cancel.", UI.TextDim);
         };
-        shortcutEntry = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2, BackColor = UI.Surface };
+        shortcutEntry = new BufferedTable { RowCount = 1, ColumnCount = 2, BackColor = UI.Surface };
         shortcutEntry.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        shortcutEntry.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(88)));
+        shortcutEntry.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UI.F(94)));
         shortcutEntry.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        shortcutField.Dock = DockStyle.Fill;
+        shortcutField.Margin = Padding.Empty;
+        recordShortcutButton.Dock = DockStyle.Fill;
+        recordShortcutButton.Margin = new Padding(UI.Px(8), 0, 0, 0);
         shortcutEntry.Controls.Add(shortcutField, 0, 0);
         shortcutEntry.Controls.Add(recordShortcutButton, 1, 0);
-        swap.Controls.Add(targetSeg);
-        swap.Controls.Add(shortcutEntry);
+
+        keyCaps = new KeyCaps();
+        shortcutBlock = new BufferedTable { Dock = DockStyle.Top, ColumnCount = 1, BackColor = UI.Surface, Height = UI.Px(88) };
+        shortcutBlock.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        AddRow(shortcutBlock, shortcutEntry, 44, new Padding(0, 0, 0, UI.Px(8)));
+        AddRow(shortcutBlock, keyCaps, 36);
+
+        commandField = new TextField(null, "e.g. Start-Process notepad") { Dock = DockStyle.Top, Height = UI.Px(44), Visible = false, Margin = Padding.Empty };
+        commandField.ValueChanged += (_, _) => UpdateNewActionForm();
+
         swap.Controls.Add(commandField);
-        AddRow(t, swap, 46, new Padding(0, 0, 0, UI.Px(6)));
+        swap.Controls.Add(shortcutBlock);
+        AddRow(t, swap, 90);
 
         note = new TextLabel("", 9f, false, UI.TextDim) { Wrap = true, AutoFit = false };
-        AddRow(t, note, 56, new Padding(0, UI.Px(8), 0, 0));
-
-        AddRow(t, new Panel { BackColor = UI.Surface }, 0);   // flexible spacer
+        AddRow(t, note, 52, new Padding(0, UI.Px(6), 0, 0));
 
         var editorButtons = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false,
             Margin = Padding.Empty, BackColor = UI.Surface
         };
-        saveActionButton = new Btn("Save action", BtnKind.Primary);
+        var gap = new Padding(0, 0, UI.Px(8), 0);
+        saveActionButton = new Btn("Save action", BtnKind.Primary) { Margin = gap };
         saveActionButton.Click += (_, _) => SaveCustomAction();
-        cancelActionButton = new Btn("Cancel edit", BtnKind.Secondary) { Visible = false };
-        cancelActionButton.Click += (_, _) => ResetActionEditor();
+        cancelActionButton = new Btn("Cancel", BtnKind.Secondary) { Visible = false, Margin = gap };
+        cancelActionButton.Click += (_, _) => { ResetActionEditor(); ShowNote("Edit cancelled.", UI.TextDim); };
+        testButton = new Btn("Test run", BtnKind.Secondary, Glyph.Play) { Visible = false, Margin = gap };
+        testButton.Click += (_, _) =>
+        {
+            string command = commandField.Value.Trim();
+            if (command.Length == 0) { ShowNote("Enter a command to test first.", UI.Danger); commandField.FocusInput(); return; }
+            RunPowerShellCommand(command);
+            ShowNote("Started. It runs hidden, so you will only see a result if your command shows one.", UI.TextDim);
+        };
+        assignButton = new Btn("Assign to a button", BtnKind.Ghost, Glyph.Mouse) { Visible = false, Margin = gap };
+        assignButton.Click += (_, _) => ShowScreen("Buttons");
         editorButtons.Controls.Add(saveActionButton);
         editorButtons.Controls.Add(cancelActionButton);
-        AddRow(t, editorButtons, 40);
+        editorButtons.Controls.Add(testButton);
+        editorButtons.Controls.Add(assignButton);
+        AddRow(t, editorButtons, 40, new Padding(0, UI.Px(8), 0, 0));
+        AddRow(t, new Panel { BackColor = UI.Surface }, 0);   // flexible spacer
 
         card.Controls.Add(t);
         UpdateNewActionForm();
@@ -1942,13 +1965,13 @@ public sealed class MainForm : Form
 
     Control BuildLibraryCard()
     {
-        var card = new Card { Dock = DockStyle.Fill, Margin = new Padding(UI.Px(12), 0, UI.Px(32), UI.Px(32)), Padding = new Padding(UI.Px(10)) };
+        var card = new Card { Dock = DockStyle.Fill, Margin = new Padding(UI.Px(12), 0, UI.Px(32), UI.Px(32)), Padding = new Padding(UI.Px(10)), HonorPadding = true };
         var t = Column(UI.Surface);
         var titleRow = new BufferedTable { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2, BackColor = UI.Surface };
         titleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         titleRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         titleRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        titleRow.Controls.Add(new TextLabel("Action library", 12f, true) { PadLeft = UI.Px(12), AutoFit = false }, 0, 0);
+        titleRow.Controls.Add(new TextLabel("Action library", 12f, true) { PadLeft = UI.Px(6), AutoFit = false, Dock = DockStyle.Fill }, 0, 0);
         libraryCount = new TextLabel("", 8.5f, false, UI.TextFaint) { AutoFit = true, PadLeft = UI.Px(4) };
         titleRow.Controls.Add(libraryCount, 1, 0);
         AddRow(t, titleRow, 42);
@@ -1992,7 +2015,7 @@ public sealed class MainForm : Form
         var rows = BuildRows(editingActionName, librarySearch?.Value.Trim() ?? "", true, null, libraryScope?.SelectedIndex ?? 0);
         libraryList.EmptyText = (librarySearch?.Value.Trim().Length ?? 0) > 0
             ? "No actions match your search."
-            : libraryScope?.SelectedIndex == 2 ? "No custom actions yet." : "No actions available.";
+            : libraryScope?.SelectedIndex == 2 ? "No custom actions yet. Create your first one on the left." : "No actions available.";
         int actionCount = rows.Count(row => row.Kind == RowKind.Item);
         libraryCount.Text = actionCount == 1 ? "1 action" : $"{actionCount} actions";
         libraryList.SetRows(rows, true);
@@ -2000,25 +2023,25 @@ public sealed class MainForm : Form
 
     void UpdateNewActionForm()
     {
-        bool keyboard = typeSeg.SelectedIndex == 2;
-        bool powershell = typeSeg.SelectedIndex == 3;
-        targetSeg.Visible = !keyboard && !powershell;
-        shortcutEntry.Visible = keyboard;
-        shortcutField.Visible = keyboard;
-        recordShortcutButton.Visible = keyboard;
-        commandField.Visible = powershell;
-        if (!keyboard && recordingShortcut) StopShortcutRecording();
-        targetLabel.Text = keyboard ? "Shortcut" : powershell ? "PowerShell command" : "Mouse button";
+        if (assignButton == null) return;   // editor still being built
+        bool shortcut = typeChoice.SelectedIndex == 0;
+        shortcutBlock.Visible = shortcut;
+        commandField.Visible = !shortcut;
+        testButton.Visible = !shortcut;
+        assignButton.Visible = false;
+        if (!shortcut && recordingShortcut) StopShortcutRecording();
+        targetLabel.Text = shortcut ? "Shortcut" : "PowerShell command";
+
+        string typed = shortcutField.Value.Trim();
+        keyCaps.Value = typed;
+        keyCaps.Invalid = typed.Length > 0 && !TryParseShortcut(typed, out _, out _);
+
         if (!recordingShortcut)
         {
             note.ForeColor = UI.TextDim;
-            note.Text = typeSeg.SelectedIndex switch
-            {
-                0 => "Keeps the mouse button pressed for as long as you hold the physical button. Good for dragging.",
-                1 => "Sends a single click each time you press the physical button.",
-                2 => "Type a shortcut or record a key combination. Win shortcuts may need to be typed manually.",
-                _ => "Runs in hidden, non-interactive Windows PowerShell when triggered. Only use commands you trust."
-            };
+            note.Text = shortcut
+                ? "Click Record and press the keys, or type a combination like Ctrl + Shift + S. Windows-key shortcuts have to be typed."
+                : "Runs hidden in Windows PowerShell each time the button is pressed. Only use commands you trust.";
         }
     }
 
@@ -2100,17 +2123,20 @@ public sealed class MainForm : Form
 
     void EditCustomAction(CustomAction action)
     {
+        // Types 0 and 1 are the old mouse hold/click actions. They keep working, but the editor only offers
+        // shortcuts and PowerShell now, so editing one starts a conversion.
+        bool legacy = action.Type < 2;
         editingActionName = action.Name;
         nameField.Value = action.Name;
-        typeSeg.SelectedIndex = action.Type;
-        shortcutField.Value = action.Shortcut ?? "";
-        commandField.Value = action.PowerShellCommand ?? "";
-        int targetIndex = Array.IndexOf(TargetNames, action.MouseTarget);
-        targetSeg.SelectedIndex = targetIndex >= 0 ? targetIndex : 0;
+        typeChoice.SelectedIndex = action.Type == 3 ? 1 : 0;
+        shortcutField.Value = action.Type == 2 ? action.Shortcut ?? "" : "";
+        commandField.Value = action.Type == 3 ? action.PowerShellCommand ?? "" : "";
         StopShortcutRecording();
         UpdateNewActionForm();
         UpdateEditorButtons();
-        ShowNote($"Editing “{action.Name}”. Save to update its existing button assignments.", UI.TextDim);
+        ShowNote(legacy
+            ? $"“{action.Name}” is an old mouse button action. Pick a shortcut or script and save to replace it. Buttons using it keep their assignment."
+            : $"Editing “{action.Name}”. Saving keeps its existing button assignments.", UI.TextDim);
         RefreshLibrary();
     }
 
@@ -2121,9 +2147,7 @@ public sealed class MainForm : Form
         nameField.Value = "";
         shortcutField.Value = "";
         commandField.Value = "";
-        typeSeg.SelectedIndex = 0;
-        targetSeg.SelectedIndex = 0;
-        note.ForeColor = UI.TextDim;
+        typeChoice.SelectedIndex = 0;
         UpdateNewActionForm();
         UpdateEditorButtons();
         RefreshLibrary();
@@ -2132,8 +2156,10 @@ public sealed class MainForm : Form
     void UpdateEditorButtons()
     {
         if (saveActionButton == null) return;
-        saveActionButton.Text = editingActionName == null ? "Save action" : "Update action";
-        cancelActionButton.Visible = editingActionName != null;
+        bool editing = editingActionName != null;
+        editorTitle.Text = editing ? "Edit action" : "New action";
+        saveActionButton.Text = editing ? "Update action" : "Save action";
+        cancelActionButton.Visible = editing;
     }
 
     void ShowNote(string text, Color color)
@@ -2145,7 +2171,8 @@ public sealed class MainForm : Form
     void SaveCustomAction()
     {
         string name = nameField.Value.Trim();
-        int type = typeSeg.SelectedIndex;
+        bool isShortcut = typeChoice.SelectedIndex == 0;
+        int type = isShortcut ? 2 : 3;
 
         if (name.Length == 0) { ShowNote("Give the action a name first.", UI.Danger); nameField.FocusInput(); return; }
         if (name.Equals(Inherit, StringComparison.OrdinalIgnoreCase) ||
@@ -2164,18 +2191,17 @@ public sealed class MainForm : Form
             return;
         }
 
-        string? mouse = null, key = null, command = null;
-        if (type == 2)
+        string? key = null, command = null;
+        if (isShortcut)
         {
             key = shortcutField.Value.Trim();
             if (!TryParseShortcut(key, out _, out var error)) { ShowNote(error ?? "That shortcut isn't valid.", UI.Danger); shortcutField.FocusInput(); return; }
         }
-        else if (type == 3)
+        else
         {
             command = commandField.Value.Trim();
             if (command.Length == 0) { ShowNote("Enter a PowerShell command first.", UI.Danger); commandField.FocusInput(); return; }
         }
-        else mouse = TargetNames[Math.Max(0, targetSeg.SelectedIndex)];
 
         string? previousName = editingActionName;
         if (previousName != null && !previousName.Equals(name, StringComparison.OrdinalIgnoreCase))
@@ -2185,22 +2211,16 @@ public sealed class MainForm : Form
                     map[binding.Key] = name;
         }
         customActions.RemoveAll(a => a.Name.Equals(previousName ?? name, StringComparison.OrdinalIgnoreCase));
-        customActions.Add(new CustomAction(name, type, mouse, key, command));
-        if (previousName == null)
-        {
-            nameField.Value = "";
-            shortcutField.Value = "";
-            commandField.Value = "";
-        }
-        else editingActionName = name;
+        customActions.Add(new CustomAction(name, type, null, key, command));
         SaveConfig();
 
-        StopShortcutRecording();
+        // Back to a blank editor, show the result in the library, and offer the next step.
+        ResetActionEditor();
+        if (libraryScope != null && libraryScope.SelectedIndex == 1) libraryScope.SelectedIndex = 2;
         ShowNote(previousName == null
-            ? $"Saved “{name}”. Select it on the Buttons page to assign it."
+            ? $"Saved “{name}”. Assign it to a button to start using it."
             : $"Updated “{name}”. Existing button assignments are preserved.", UI.Good);
-        UpdateEditorButtons();
-        RefreshLibrary();
+        assignButton.Visible = true;
     }
 
     // ── shared list content ──────────────────────────────────────────────────────────────────
@@ -2209,6 +2229,7 @@ public sealed class MainForm : Form
     List<ListRow> BuildRows(string? selectedName, string filter, bool deletable, string? forSource = null, int libraryScopeIndex = 0, bool forDoubleTap = false)
     {
         var all = actions.Values.Concat(customActions.Select(c => c.ToDef())).ToList();
+        var priorityNames = new List<string>();
         if (deletable && libraryScopeIndex == 1) all.RemoveAll(a => a.Category == "Custom actions");
         else if (deletable && libraryScopeIndex == 2) all.RemoveAll(a => a.Category != "Custom actions");
         if (forSource != null)
@@ -2219,20 +2240,38 @@ public sealed class MainForm : Form
             if (editingAppProfile != null)
             {
                 all.Insert(0, new ActionDef(UseGlobalBinding, "Layers", "Layer", "Use this button's global binding", null, null));
+                priorityNames.Add(UseGlobalBinding);
                 if (editingShift)
+                {
                     all.Insert(1, new ActionDef(Inherit, "Layers", "Layer", "Use this app profile's base-layer action", null, null));
+                    priorityNames.Add(Inherit);
+                }
             }
             else if (editingShift)
+            {
                 all.Insert(0, new ActionDef(Inherit, "Layers", "Layer", "Do whatever this button does on the base layer", null, null));
+                priorityNames.Add(Inherit);
+            }
+            priorityNames.Add("Unassigned");
         }
         all = all.Where(a => filter.Length == 0 || UI.Has(a.Name, filter) || UI.Has(a.Category, filter) || UI.Has(a.Detail, filter)).ToList();
 
         var rows = new List<ListRow>();
-        foreach (var category in all.Select(a => a.Category).Distinct()
+        foreach (var name in priorityNames)
+        {
+            var a = all.FirstOrDefault(a => a.Name == name);
+            if (a != null) rows.Add(new ListRow
+            {
+                Kind = RowKind.Item, Title = a.Name, Subtitle = a.Detail, Tag = a.Name,
+                Selected = a.Name == selectedName
+            });
+        }
+        var categorized = all.Where(a => !priorityNames.Contains(a.Name)).ToList();
+        foreach (var category in categorized.Select(a => a.Category).Distinct()
                      .OrderBy(c => { int i = Array.IndexOf(CategoryOrder, c); return i < 0 ? 99 : i; }))
         {
             rows.Add(new ListRow { Kind = RowKind.Header, Title = category });
-            foreach (var a in all.Where(a => a.Category == category).OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase))
+            foreach (var a in categorized.Where(a => a.Category == category).OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase))
                 rows.Add(new ListRow
                 {
                     Kind = RowKind.Item, Title = a.Name, Subtitle = a.Detail, Tag = a.Name,

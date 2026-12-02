@@ -222,6 +222,19 @@ internal sealed class FooterBar : Surface
 
 internal sealed class Card : Surface
 {
+    /// <summary>Plain controls ignore Padding when docking children, so opt-in: children are inset by Padding plus the 1px border.</summary>
+    public bool HonorPadding { get; set; }
+
+    public override Rectangle DisplayRectangle
+    {
+        get
+        {
+            if (!HonorPadding) return base.DisplayRectangle;
+            var p = Padding;
+            return new Rectangle(p.Left + 1, p.Top + 1, Math.Max(0, Width - p.Horizontal - 2), Math.Max(0, Height - p.Vertical - 2));
+        }
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; Smooth(g);
@@ -1728,5 +1741,120 @@ internal sealed class MouseView : Surface
             targetRegionPaths.Clear();
         }
         base.Dispose(disposing);
+    }
+}
+
+// ───────────────────────────── custom action editor controls ─────────────────────────────
+
+/// <summary>Row of large selectable tiles (icon, title, one-line description). Used where a segmented bar is too terse.</summary>
+internal sealed class ChoiceCards : Surface
+{
+    internal sealed record Choice(string Title, string Detail, Glyph Icon);
+
+    Choice[] items = Array.Empty<Choice>();
+    int selected, hot = -1;
+
+    public event EventHandler? SelectedIndexChanged;
+
+    public Choice[] Items { get => items; set { items = value; Invalidate(); } }
+
+    public int SelectedIndex
+    {
+        get => selected;
+        set { if (value == selected) return; selected = value; Invalidate(); SelectedIndexChanged?.Invoke(this, EventArgs.Empty); }
+    }
+
+    public ChoiceCards() { Height = UI.Px(80); Cursor = Cursors.Hand; TabStop = true; }
+
+    protected override bool IsInputKey(Keys keyData) => keyData == Keys.Left || keyData == Keys.Right || base.IsInputKey(keyData);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Left && selected > 0) { SelectedIndex = selected - 1; e.Handled = true; }
+        else if (e.KeyCode == Keys.Right && selected < items.Length - 1) { SelectedIndex = selected + 1; e.Handled = true; }
+    }
+
+    RectangleF Tile(int i)
+    {
+        float gap = UI.F(8), w = (Width - gap * (items.Length - 1)) / Math.Max(1, items.Length);
+        return new RectangleF(i * (w + gap), 0, w, Height);
+    }
+
+    int IndexAt(int x, int y)
+    {
+        for (int i = 0; i < items.Length; i++) if (Tile(i).Contains(x, y)) return i;
+        return -1;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); int i = IndexAt(e.X, e.Y); if (i != hot) { hot = i; Invalidate(); } }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = -1; Invalidate(); }
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); int i = IndexAt(e.X, e.Y); if (i >= 0) { SelectedIndex = i; Focus(); } }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; Smooth(g);
+        g.Clear(Backdrop);
+        var titleFont = UI.Fnt(9.5f, true);
+        var detailFont = UI.Fnt(8.5f);
+        for (int i = 0; i < items.Length; i++)
+        {
+            var t = Tile(i);
+            var r = new RectangleF(t.X + .5f, t.Y + .5f, t.Width - 1, t.Height - 1);
+            bool sel = i == selected, over = i == hot;
+            UI.FillRound(g, sel ? UI.Mix(UI.Field, UI.Accent, .12f) : over ? UI.SurfaceHover : UI.Field, r, UI.F(10));
+            UI.StrokeRound(g, sel ? Color.FromArgb(150, UI.Accent) : over ? UI.BorderStrong : UI.Border, r, UI.F(10), sel ? UI.F(1.5f) : 1f);
+
+            int pad = UI.Px(14), icon = UI.Px(18);
+            Icons.Draw(g, items[i].Icon, new RectangleF(t.X + pad, t.Y + UI.Px(14), icon, icon), sel ? UI.Accent : UI.TextDim, UI.F(1.5f));
+            UI.DrawText(g, items[i].Title, titleFont, sel ? UI.Text : UI.TextDim,
+                new Rectangle((int)t.X + pad + icon + UI.Px(8), (int)t.Y + UI.Px(12), (int)t.Width - pad * 2 - icon - UI.Px(8), UI.Px(22)));
+            UI.DrawText(g, items[i].Detail, detailFont, UI.TextFaint,
+                new Rectangle((int)t.X + pad, (int)t.Y + UI.Px(44), (int)t.Width - pad * 2, UI.Px(20)));
+        }
+        DrawFocus(g, new RectangleF(0, 0, Width - 1, Height - 1), UI.F(10));
+    }
+}
+
+/// <summary>Borderless preview of a shortcut as key caps ("Ctrl" "Shift" "S"). Caps turn red when the text can't be parsed.</summary>
+internal sealed class KeyCaps : Surface
+{
+    string value = "";
+    bool invalid;
+
+    public string Value { get => value; set { this.value = value ?? ""; Invalidate(); } }
+    public bool Invalid { get => invalid; set { invalid = value; Invalidate(); } }
+
+    public KeyCaps() { Height = UI.Px(36); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; Smooth(g);
+        g.Clear(Backdrop);
+
+        var parts = value.Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0)
+        {
+            UI.DrawText(g, "Preview shows here", UI.Fnt(9f), UI.TextFaint, new Rectangle(0, 0, Width, Height));
+            return;
+        }
+
+        var font = UI.Fnt(9f, true);
+        int x = 0, capH = UI.Px(28), y = (Height - capH) / 2, plus = UI.Px(16);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            int w = Math.Max(UI.Px(30), UI.TextWidth(parts[i], font) + UI.Px(20));
+            if (x + w > Width) break;
+            var cap = new RectangleF(x, y, w, capH);
+            UI.FillRound(g, UI.SurfaceHover, cap, UI.F(6));
+            UI.StrokeRound(g, invalid ? UI.Danger : UI.BorderStrong, new RectangleF(cap.X + .5f, cap.Y + .5f, cap.Width - 1, cap.Height - 1), UI.F(6));
+            UI.DrawText(g, parts[i], font, invalid ? UI.Danger : UI.Text, Rectangle.Round(cap), TextFormatFlags.HorizontalCenter);
+            x += w;
+            if (i < parts.Length - 1)
+            {
+                UI.DrawText(g, "+", UI.Fnt(9f), UI.TextFaint, new Rectangle(x, 0, plus, Height), TextFormatFlags.HorizontalCenter);
+                x += plus;
+            }
+        }
     }
 }

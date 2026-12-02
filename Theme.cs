@@ -93,7 +93,7 @@ internal static class UI
             TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
 }
 
-internal enum Glyph { Mouse, Bolt, Search, Close, Plus, Check, Settings, Global, Refresh }
+internal enum Glyph { Mouse, Bolt, Search, Close, Plus, Check, Settings, Global, Refresh, Keyboard, Terminal, Play }
 
 /// <summary>Line icons drawn with paths, so they scale with DPI and never depend on installed fonts.</summary>
 internal static class Icons
@@ -146,6 +146,27 @@ internal static class Icons
                 g.DrawEllipse(pen, x + w * .60f, y + h * .14f, w * .26f, h * .26f);
                 g.DrawEllipse(pen, x + w * .14f, y + h * .60f, w * .26f, h * .26f);
                 g.DrawEllipse(pen, x + w * .60f, y + h * .60f, w * .26f, h * .26f);
+                break;
+            case Glyph.Keyboard:
+            {
+                var body = new RectangleF(x + w * .06f, y + h * .22f, w * .88f, h * .56f);
+                using var path = UI.RoundRect(body, UI.F(2.5f));
+                g.DrawPath(pen, path);
+                foreach (float kx in new[] { .24f, .42f, .60f, .78f }) g.DrawLine(pen, P(kx, .41f), P(kx + .01f, .41f));
+                g.DrawLine(pen, P(.30f, .62f), P(.70f, .62f));
+                break;
+            }
+            case Glyph.Terminal:
+            {
+                var body = new RectangleF(x + w * .06f, y + h * .14f, w * .88f, h * .72f);
+                using var path = UI.RoundRect(body, UI.F(2.5f));
+                g.DrawPath(pen, path);
+                g.DrawLines(pen, new[] { P(.24f, .38f), P(.40f, .50f), P(.24f, .62f) });
+                g.DrawLine(pen, P(.50f, .64f), P(.74f, .64f));
+                break;
+            }
+            case Glyph.Play:
+                g.DrawPolygon(pen, new[] { P(.30f, .18f), P(.82f, .50f), P(.30f, .82f) });
                 break;
             case Glyph.Refresh:
                 g.DrawArc(pen, x + w * .18f, y + h * .18f, w * .64f, h * .64f, 35, 285);
