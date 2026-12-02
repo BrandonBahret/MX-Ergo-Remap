@@ -1,0 +1,16 @@
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\bin\Release\net8.0-windows\front.png
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\bin\Release\net8.0-windows\ErgoControl.exe
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\bin\Release\net8.0-windows\ErgoControl.deps.json
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\bin\Release\net8.0-windows\ErgoControl.runtimeconfig.json
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\bin\Release\net8.0-windows\ErgoControl.dll
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\bin\Release\net8.0-windows\ErgoControl.pdb
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\ErgoControl.GeneratedMSBuildEditorConfig.editorconfig
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\ErgoControl.AssemblyInfoInputs.cache
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\ErgoControl.AssemblyInfo.cs
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\ErgoControl.csproj.CoreCompileInputs.cache
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\ErgoControl.sourcelink.json
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\ErgoControl.dll
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\refint\ErgoControl.dll
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\ErgoControl.pdb
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\ErgoControl.genruntimeconfig.cache
+M:\Projects\Vibecoded_Apps\MX_Ergo_Control\build\obj\Release\net8.0-windows\ref\ErgoControl.dll
