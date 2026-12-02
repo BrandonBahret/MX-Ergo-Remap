@@ -9,6 +9,8 @@
     <AssemblyName>ErgoControl</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <Content Include="front.png"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="..\..\assets\front.png" Link="front.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 </Project>

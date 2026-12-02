@@ -3,6 +3,8 @@
 ##
 ## Get latest from `dotnet new gitignore`
 
+
+
 # dotenv files
 .env
 
@@ -482,3 +484,8 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Local implementation notes and standalone diagnostic utility
+/how to fix the updates after button press issue.txt
+/led control and battery monitoring notes.txt
+/hidapitester.exe

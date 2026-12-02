@@ -1,14 +1,27 @@
 # MX-Ergo-Remap
-Vibecoded Alternative to Logi Options for the MX Ergo, adds new functionality like HyperShift layers
+MX-Ergo-Remap is a Windows companion for the Logitech MX Ergo trackball. It replaces the standard button assignments with configurable actions, including multi-tap gestures and app-specific layers.
 
-The Buttons diagram keeps button dots visible and highlights click and tilt regions when hovered. Select a button and use the Single press / Double-tap / Triple-tap tabs in its action sheet to assign actions to each gesture. A mapped left click sends a complete click when tapped; holding the source for 150 ms keeps the mouse button down for dragging. When a double- or triple-tap action is assigned, ordinary single actions wait up to 300 ms for another press; when a triple-tap action is assigned, the double-tap action also waits up to 300 ms for a third press. Hold actions remain immediate.
+## What it does
 
-Point and scroll settings include device-side pointer speed, standard or inverted wheel direction, and smooth scrolling. Pointer speed uses the MX Ergo's HID++ pointer-motion scaling feature (50% is the 1× default) and does not change Windows pointer settings. Scroll direction and smooth scrolling require the receiver's wheel-interception feature. The sidebar also shows the mouse's reported battery level and charging state.
+- **Remap buttons:** Assign built-in actions or custom keyboard shortcuts to mouse buttons, wheel tilt, and other controls. Single, double-, and triple-tap actions are supported.
+- **Add a Shift layer:** Hold a button to access a second set of bindings, similar to HyperShift.
+- **Use app profiles:** Create bindings for a focused app or while an app is open. Conflicting open-app overrides fall back to the global binding.
+- **Tune pointing and scrolling:** Adjust the mouse's device-side pointer speed, invert scrolling, or enable smooth scrolling when supported by the receiver.
+- **Run custom actions:** Create reusable PowerShell actions or shortcuts that send, hold, or toggle key combinations.
+- **Monitor the device:** View reported battery and charging state. The app detects disconnects and reapplies settings when the mouse reconnects.
 
-Use Settings to reset button bindings.
+## Build
 
-On the Buttons page, select the global icon or an app icon to choose which keybindings to edit. Use the plus button to open the right-side app-profile panel, where Windows' AppsFolder catalog supplies app names and icons. Apps are grouped into Media, Productivity, Utility, and a collapsed Show more section. Results are cached for the session; use the refresh icon to rescan. Check an app to add its profile, then choose **Focused** or **While open** directly in that app's row. Confirm applies the checked apps and condition changes; Discard leaves existing profiles unchanged. Focused profiles apply only while their app is the foreground window. While-open profiles apply while Windows reports a window for that app, including when minimized. While-open profiles combine their non-conflicting overrides; conflicts fall back to the global action and show a Windows notification. An override from the foreground app's profile takes precedence over while-open profiles for that binding. Bindings not overridden by either the foreground profile or an open profile use the global binding. App profiles also support the Shift layer and double- and triple-tap actions.
+Requires Windows and the .NET 8 SDK. Connect an MX Ergo through a compatible Logitech receiver, then build with:
 
-ErgoControl listens for the receiver's wireless link notifications and periodically checks the mouse as a fallback. If the mouse is turned off or switches hosts, the app marks it disconnected and reconnects so its settings are reapplied when it returns.
+```powershell
+dotnet build src\ErgoControl\ErgoControl.csproj -c Release
+```
 
-The Actions library groups built-in actions into recommended, media, mouse, keyboard, and Windows actions. Media actions control system volume and the active media session; Windows actions include desktop, task view, clipboard history, screenshots, common system locations, and locking the workstation. Create reusable PowerShell actions with a one-line command; they run non-interactively in a hidden Windows PowerShell process when triggered. Only use commands you trust. Custom keyboard shortcuts can be sent once, held while the assigned button is down, or toggled on and off with repeated presses.
+Or run `build.bat` from the repository root. The executable is written under `src\ErgoControl\bin\Release\net8.0-windows`.
+
+## Repository layout
+
+- `src/ErgoControl/` - application source and project file
+- `assets/` - mouse illustrations and button-region geometry
+- `docs/diagnostics/` - useful device and HID++ diagnostic records
